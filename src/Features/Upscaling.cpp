@@ -25,6 +25,63 @@
 
 #define I18N_KEY_PREFIX "feature.upscaling."
 
+namespace
+{
+	/** Lists the user-provided NVIDIA runtime files DLSS Frame Generation needs and what is missing. */
+	void DrawStreamlineRuntimeStatus(const StreamlineRuntime& a_runtime)
+	{
+		if (!ImGui::TreeNodeEx(T(TKEY("dlssg_runtime"), "DLSS Frame Generation Runtime"), ImGuiTreeNodeFlags_SpanAvailWidth))
+			return;
+
+		if (!a_runtime.Scanned()) {
+			ImGui::TextDisabled("%s", T(TKEY("dlssg_runtime_not_scanned"), "Streamline was not loaded in this session."));
+			ImGui::TreePop();
+			return;
+		}
+
+		const auto folder = stl::utf16_to_utf8(a_runtime.ActiveDir()).value_or(std::string{});
+		if (a_runtime.UsingUserDir())
+			Util::Text::Success(T(TKEY("dlssg_runtime_user_folder"), "Using your Streamline files: %s"), folder.c_str());
+		else
+			ImGui::TextWrapped(T(TKEY("dlssg_runtime_default_folder"), "Using the Streamline files of Community Shaders: %s"), folder.c_str());
+
+		const uint32_t issues = a_runtime.Issues();
+		if (issues & StreamlineRuntime::kIssueUserDirIncomplete)
+			Util::Text::WrappedWarning("%s", T(TKEY("dlssg_runtime_user_incomplete"),
+												 "Streamline-DLSSG is incomplete: it needs sl.interposer, sl.common, sl.dlss, sl.reflex and sl.pcl from one Streamline release."));
+		if (issues & StreamlineRuntime::kIssueUserDirMixedVersions)
+			Util::Text::WrappedWarning("%s", T(TKEY("dlssg_runtime_user_mixed"),
+												 "The sl.*.dll files in Streamline-DLSSG come from different Streamline releases. Copy all of them from the same release."));
+		if (!a_runtime.FrameGenerationFilesAvailable())
+			Util::Text::WrappedWarning("%s", T(TKEY("dlssg_runtime_fg_missing"),
+												 "DLSS Frame Generation needs sl.dlss_g.dll and nvngx_dlssg.dll. They are not included in this mod; see README.txt in Streamline-DLSSG."));
+		else if (!a_runtime.ExtendedMfgAvailable())
+			Util::Text::WrappedInfo("%s", T(TKEY("dlssg_runtime_no_extended_mfg"),
+											  "Streamline is older than 2.11: Dynamic Multi Frame Generation and 6x are unavailable."));
+
+		if (ImGui::BeginTable("##dlssg_runtime_files", 2, ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerV | ImGuiTableFlags_SizingStretchProp)) {
+			ImGui::TableSetupColumn(T("ui.dll_table.name", "DLL Name"));
+			ImGui::TableSetupColumn(T("ui.dll_table.version", "Version"));
+			ImGui::TableHeadersRow();
+			for (const auto& file : a_runtime.Active().files) {
+				ImGui::TableNextRow();
+				ImGui::TableNextColumn();
+				ImGui::TextUnformatted(file.name);
+				ImGui::TableNextColumn();
+				if (!file.found)
+					ImGui::TextDisabled("%s", T(TKEY("dlssg_runtime_file_missing"), "missing"));
+				else if (file.version)
+					ImGui::TextUnformatted(file.version->string(".").c_str());
+				else
+					ImGui::TextDisabled("%s", T(TKEY("dlssg_runtime_file_unknown_version"), "unknown version"));
+			}
+			ImGui::EndTable();
+		}
+
+		ImGui::TreePop();
+	}
+}
+
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(
 	Upscaling::Settings,
 	upscaleMethod,
@@ -34,6 +91,10 @@ NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(
 	frameGenerationMode,
 	frameGenerationForceEnable,
 	frameGenerationAllowInMenus,
+	frameGenerationBackend,
+	dlssgMultiplier,
+	dlssgDynamic,
+	dlssgTargetFps,
 	streamlineLogLevel,
 	sharpnessFSR,
 	sharpnessEnabledDLSS,
@@ -73,7 +134,15 @@ HRESULT WINAPI hk_D3D11CreateDeviceAndSwapChainUpscaling(
 	globals::state->SetAdapterDescription(adapterDesc.Description);
 
 	auto& upscaling = globals::features::upscaling;
-	upscaling.LoadUpscalingSDKs();
+
+	// The frame-generation backend must be known before Streamline initializes: DLSS-G needs it on
+	// D3D12, everything else runs it on D3D11.
+	const double refreshRate = Upscaling::GetRefreshRate(pSwapChainDesc->OutputWindow);
+	const bool frameGenerationWanted = pSwapChainDesc->Windowed && upscaling.settings.frameGenerationMode &&
+	                                   (refreshRate >= 120 || upscaling.settings.frameGenerationForceEnable);
+	const bool requestDLSSG = frameGenerationWanted &&
+	                          upscaling.ResolveFrameGenerationBackend(pAdapter) == Upscaling::FrameGenerationBackend::kDLSSG;
+	upscaling.LoadUpscalingSDKs(requestDLSSG);
 
 	// FLIP_DISCARD requires BufferCount >= 2 and a flip-model-compatible (non-sRGB) format.
 	pSwapChainDesc->SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
@@ -94,7 +163,6 @@ HRESULT WINAPI hk_D3D11CreateDeviceAndSwapChainUpscaling(
 		if (!pSwapChainDesc->Windowed)
 			shouldProxy = false;
 
-	auto refreshRate = Upscaling::GetRefreshRate(pSwapChainDesc->OutputWindow);
 	upscaling.refreshRate = refreshRate;
 
 	if (shouldProxy) {
@@ -117,7 +185,8 @@ HRESULT WINAPI hk_D3D11CreateDeviceAndSwapChainUpscaling(
 	if (shouldProxy) {
 		logger::info("[Frame Generation] Frame Generation enabled, using D3D12 proxy");
 
-		if (upscaling.HasFrameGenModule()) {
+		const bool dlssgReady = upscaling.streamline.initialized && upscaling.streamline.d3d12Mode;
+		if (dlssgReady || upscaling.HasFrameGenModule()) {
 			DX::ThrowIfFailed(D3D11CreateDevice(
 				pAdapter,
 				DriverType,
@@ -139,7 +208,8 @@ HRESULT WINAPI hk_D3D11CreateDeviceAndSwapChainUpscaling(
 
 			upscaling.d3d12SwapChainActive = true;
 
-			if (upscaling.IsBackendInitialized()) {
+			// In D3D12 mode Streamline is bound to the proxy's D3D12 device by CreateProxySwapChain.
+			if (upscaling.IsBackendInitialized() && !upscaling.streamline.d3d12Mode) {
 				upscaling.UpgradeBackendInterface((void**)&(*ppDevice));
 				// Don't wrap the swap chain with Streamline when using the D3D12
 				// proxy.  The proxy's GetDevice() returns the D3D11 device for
@@ -312,11 +382,14 @@ void Upscaling::DrawSettings()
 	ImGui::SeparatorText(T(TKEY("frame_generation"), "Frame Generation"));
 	ImGui::Text("%s", T(TKEY("frame_generation_desc"),
 						  "Frame Generation interpolates real frames with generated ones for a smoother experience"));
-	ImGui::Text("%s", T(TKEY("frame_generation_tech"),
-						  "Uses AMD FSR Frame Generation technology"));
+	ImGui::Text("%s", T(TKEY("frame_generation_tech_backends"),
+						  "Uses AMD FSR or NVIDIA DLSS Frame Generation"));
 	if (HasFrameGenModule())
 		ImGui::Text("%s", T(TKEY("frame_generation_available"),
 							  "AMD FSR Frame Generation is available."));
+	if (streamline.featureDLSSG)
+		ImGui::Text("%s", T(TKEY("dlssg_available"),
+							  "NVIDIA DLSS Frame Generation is available."));
 	ImGui::Text("%s", T(TKEY("frame_generation_proxy_note"),
 						  "Requires a D3D11 to D3D12 proxy which can create compatibility issues"));
 	ImGui::Text("%s", T(TKEY("frame_generation_restart_note"),
@@ -373,15 +446,21 @@ void Upscaling::DrawSettings()
 		ImGui::TextUnformatted(T(TKEY("frame_generation_in_menus_tooltip_2"), "May feel smoother, but increases menu input latency."));
 	}
 
+	DrawFrameGenerationBackendSettings();
+
+	DrawStreamlineRuntimeStatus(streamline.runtime);
+
 	if (streamline.reflexSupportedOnCurrentAdapter) {
 		ImGui::SeparatorText(T(TKEY("nvidia_reflex"), "NVIDIA Reflex"));
-		const bool reflexBlockedByFrameGeneration = frameGenerationDx12PathActive;
+		const bool reflexBlockedByFrameGeneration = frameGenerationDx12PathActive && !dlssgSwapChainActive;
 		const bool reflexAvailable = streamline.initialized && streamline.featureReflex;
 		const bool reflexControlsAvailable = reflexAvailable && !reflexBlockedByFrameGeneration;
 		const bool markerOptimizationAvailable = reflexControlsAvailable && streamline.featurePCL;
 		if (reflexBlockedByFrameGeneration) {
 			ImGui::TextDisabled("%s", T(TKEY("reflex_blocked_by_fg"), "Reflex is unavailable while the DX12 frame-generation swapchain is active."));
 		}
+		if (dlssgSwapChainActive)
+			ImGui::TextDisabled("%s", T(TKEY("reflex_forced_by_dlssg"), "DLSS Frame Generation keeps Low Latency Mode on."));
 
 		if (!reflexAvailable) {
 			ImGui::TextDisabled("%s", T(TKEY("reflex_not_available"), "Reflex is not available. Ensure sl.reflex.dll is present and restart."));
@@ -450,6 +529,79 @@ void Upscaling::DrawSettings()
 	}
 }
 
+void Upscaling::DrawFrameGenerationBackendSettings()
+{
+	const char* backends[] = {
+		T(TKEY("fg_backend_auto"), "Auto"),
+		T(TKEY("fg_backend_fsr"), "AMD FSR Frame Generation"),
+		T(TKEY("fg_backend_dlssg"), "NVIDIA DLSS Frame Generation")
+	};
+	int backendIndex = static_cast<int>(std::min(settings.frameGenerationBackend, static_cast<uint>(FrameGenerationBackend::kCount) - 1));
+	if (ImGui::Combo(T(TKEY("fg_backend"), "Frame Generation Backend"), &backendIndex, backends, IM_ARRAYSIZE(backends)))
+		settings.frameGenerationBackend = static_cast<uint>(backendIndex);
+	if (auto _tt = Util::HoverTooltipWrapper()) {
+		ImGui::TextUnformatted(T(TKEY("fg_backend_tooltip_1"), "Auto uses NVIDIA DLSS Frame Generation on NVIDIA GPUs when its files are installed, otherwise AMD FSR."));
+		ImGui::TextUnformatted(T(TKEY("fg_backend_tooltip_3"), "Changing this setting requires a restart."));
+	}
+
+	if (d3d12SwapChainActive) {
+		if (dlssgSwapChainActive)
+			Util::Text::Success("%s", T(TKEY("fg_backend_active_dlssg"), "Active: NVIDIA DLSS Frame Generation"));
+		else
+			ImGui::TextDisabled("%s", T(TKEY("fg_backend_active_fsr"), "Active: AMD FSR Frame Generation"));
+	}
+
+	// All multipliers stay listed. The upper limit comes only from what Streamline reports while
+	// DLSS-G runs, which an RTX 50 GPU or a frame-generation unlocker can raise.
+	const auto& status = streamline.dlssgStatus;
+	uint maxMultiplier = streamline.runtime.ExtendedMfgAvailable() ? kDLSSGMaxMultiplier : 4u;
+	if (dlssgSwapChainActive && status.framesToGenerateMax > 0)
+		maxMultiplier = std::min(kDLSSGMaxMultiplier, status.framesToGenerateMax + 1);
+
+	settings.dlssgMultiplier = std::clamp(settings.dlssgMultiplier, kDLSSGMinMultiplier, kDLSSGMaxMultiplier);
+	const auto multiplierLabel = std::format("{}x", settings.dlssgMultiplier);
+	if (ImGui::BeginCombo(T(TKEY("dlssg_multiplier"), "DLSS Frame Generation Multiplier"), multiplierLabel.c_str())) {
+		for (uint multiplier = kDLSSGMinMultiplier; multiplier <= kDLSSGMaxMultiplier; ++multiplier) {
+			const auto label = std::format("{}x", multiplier);
+			const ImGuiSelectableFlags flags = multiplier > maxMultiplier ? ImGuiSelectableFlags_Disabled : ImGuiSelectableFlags_None;
+			if (ImGui::Selectable(label.c_str(), settings.dlssgMultiplier == multiplier, flags))
+				settings.dlssgMultiplier = multiplier;
+		}
+		ImGui::EndCombo();
+	}
+	if (auto _tt = Util::HoverTooltipWrapper()) {
+		ImGui::TextUnformatted(T(TKEY("dlssg_multiplier_tooltip_1"), "Frames shown per rendered frame. Greyed-out values are not available on this system right now."));
+		ImGui::TextUnformatted(T(TKEY("dlssg_multiplier_tooltip_2"), "Above 2x needs an RTX 50 GPU or a tool that unlocks it; 5x and 6x need Streamline 2.11 or newer."));
+	}
+
+	if (dlssgSwapChainActive && status.active) {
+		const uint actualMultiplier = status.framesToGenerate + 1;
+		ImGui::TextDisabled(T(TKEY("dlssg_multiplier_requested_actual"), "Requested %ux, applied %ux, presented %u frame(s) per rendered frame"),
+			settings.dlssgMultiplier, actualMultiplier, status.framesPresented);
+
+		// Another tool (an unlocker's own menu, the NVIDIA App) can override the multiplier inside
+		// Streamline. CS reports it rather than fighting the override.
+		const bool dynamicActive = settings.dlssgDynamic && status.dynamicSupported;
+		if (!dynamicActive && status.framesPresented > 0 && status.framesPresented != actualMultiplier)
+			Util::Text::Warning("%s", T(TKEY("dlssg_multiplier_external"), "The presented multiplier differs: another tool may be controlling DLSS Frame Generation."));
+	}
+
+	const bool dynamicAvailable = streamline.runtime.ExtendedMfgAvailable() && (!dlssgSwapChainActive || status.dynamicSupported);
+	{
+		const Util::DisableGuard disableGuard(!dynamicAvailable);
+		ImGui::Checkbox(T(TKEY("dlssg_dynamic"), "Dynamic Multi Frame Generation"), &settings.dlssgDynamic);
+		if (auto _tt = Util::HoverTooltipWrapper()) {
+			ImGui::TextUnformatted(T(TKEY("dlssg_dynamic_tooltip_1"), "Lets DLSS pick the multiplier each frame to reach the target frame rate, up to the multiplier above."));
+			ImGui::TextUnformatted(T(TKEY("dlssg_dynamic_tooltip_2"), "Needs Streamline 2.11 or newer and a supported GPU."));
+		}
+
+		const Util::DisableGuard targetGuard(!settings.dlssgDynamic);
+		if (!std::isfinite(settings.dlssgTargetFps))
+			settings.dlssgTargetFps = 0.0f;
+		ImGui::SliderFloat(T(TKEY("dlssg_target_fps"), "Dynamic Target FPS (0 = refresh rate)"), &settings.dlssgTargetFps, 0.0f, 360.0f, "%.0f", ImGuiSliderFlags_AlwaysClamp);
+	}
+}
+
 void Upscaling::DrawDebugSection()
 {
 	Util::DebugSection section;
@@ -473,7 +625,7 @@ void Upscaling::DrawDebugSection()
 
 	ImGui::Separator();
 	Util::DrawDllVersionTable(T(TKEY("amd_dlls_title"), "AMD FidelityFX DLLs (click to open folder)"), FidelityFX::PluginDir, FidelityFX::dllVersions, "ffx_dll_versions");
-	Util::DrawDllVersionTable(T(TKEY("nvidia_dlls_title"), "NVIDIA Streamline DLLs (click to open folder)"), Streamline::PluginDir, Streamline::dllVersions, "sl_dll_versions");
+	Util::DrawDllVersionTable(T(TKEY("nvidia_dlls_title"), "NVIDIA Streamline DLLs (click to open folder)"), streamline.PluginDir(), Streamline::dllVersions, "sl_dll_versions");
 }
 
 void Upscaling::SaveSettings(json& o_json)
@@ -530,6 +682,18 @@ void Upscaling::LoadSettings(json& o_json)
 			clampedReflexFPSLimit);
 	}
 	settings.reflexFPSLimit = clampedReflexFPSLimit;
+	if (settings.frameGenerationBackend >= static_cast<uint>(FrameGenerationBackend::kCount)) {
+		logger::warn("[Upscaling] Loaded frameGenerationBackend {} out of range, resetting to Auto", settings.frameGenerationBackend);
+		settings.frameGenerationBackend = static_cast<uint>(FrameGenerationBackend::kAuto);
+	}
+	if (settings.dlssgMultiplier < kDLSSGMinMultiplier || settings.dlssgMultiplier > kDLSSGMaxMultiplier) {
+		logger::warn("[Upscaling] Loaded dlssgMultiplier {} out of range, clamping", settings.dlssgMultiplier);
+		settings.dlssgMultiplier = std::clamp(settings.dlssgMultiplier, kDLSSGMinMultiplier, kDLSSGMaxMultiplier);
+	}
+	if (!std::isfinite(settings.dlssgTargetFps) || settings.dlssgTargetFps < 0.0f || settings.dlssgTargetFps > 1000.0f) {
+		logger::warn("[Upscaling] Loaded dlssgTargetFps {} out of range, using the display refresh rate", settings.dlssgTargetFps);
+		settings.dlssgTargetFps = 0.0f;
+	}
 	auto iniSettingCollection = globals::game::iniPrefSettingCollection;
 	if (iniSettingCollection) {
 		auto setting = iniSettingCollection->GetSetting("bUseTAA:Display");
@@ -836,6 +1000,8 @@ ID3D11ComputeShader* Upscaling::GetEncodeTexturesCS()
 		switch (upscaleMethod) {
 		case UpscaleMethod::kDLSS:
 			defines.push_back({ "DLSS", "" });
+			if (streamline.UsesD3D12Upscale())
+				defines.push_back({ "DEPTH_OUTPUT", "" });
 			break;
 		case UpscaleMethod::kFSR:
 			defines.push_back({ "FSR", "" });
@@ -1096,6 +1262,81 @@ void Upscaling::ClearShaderCache()
 	depthRefractionUpscalePS = nullptr;  // com_ptr automatically releases
 	underwaterMaskUpscalePS = nullptr;   // com_ptr automatically releases
 	upscaleVS = nullptr;                 // com_ptr automatically releases
+	composeUICS = nullptr;
+}
+
+Upscaling::FrameGenerationBackend Upscaling::ResolveFrameGenerationBackend(IDXGIAdapter* a_adapter) const
+{
+	const auto configured = static_cast<FrameGenerationBackend>(settings.frameGenerationBackend);
+	if (configured == FrameGenerationBackend::kFSR)
+		return FrameGenerationBackend::kFSR;
+
+	// DLSS-G is NVIDIA-only. Which NVIDIA generations get it is left to Streamline and the driver
+	// (and any tool hooking them), so no GPU model is filtered out here.
+	DXGI_ADAPTER_DESC adapterDesc{};
+	const bool nvidiaAdapter = a_adapter && SUCCEEDED(a_adapter->GetDesc(&adapterDesc)) && adapterDesc.VendorId == 0x10DE;
+	if (!nvidiaAdapter) {
+		if (configured == FrameGenerationBackend::kDLSSG)
+			logger::info("[Upscaling] DLSS Frame Generation selected on a non-NVIDIA adapter; using AMD FSR Frame Generation");
+		return FrameGenerationBackend::kFSR;
+	}
+	return FrameGenerationBackend::kDLSSG;
+}
+
+bool Upscaling::ComposeUIForDLSSG()
+{
+	auto* composed = dx12SwapChain.composedBufferWrapped;
+	auto* scene = dx12SwapChain.swapChainBufferWrapped;
+	auto* ui = dx12SwapChain.uiBufferWrapped;
+	if (!composed || !composed->uav || !scene || !scene->srv || !ui || !ui->srv)
+		return false;
+
+	if (!composeUICS) {
+		logger::debug("Compiling ComposeUICS.hlsl");
+		composeUICS.attach((ID3D11ComputeShader*)Util::CompileShader(L"Data\\Shaders\\Upscaling\\ComposeUICS.hlsl", {}, "cs_5_0"));
+		if (!composeUICS) {
+			static Util::OnceFlag compileErrorLogged;
+			if (compileErrorLogged.First())
+				logger::error("[Upscaling] ComposeUICS.hlsl failed to compile; DLSS-G frames are presented without UI");
+			return false;
+		}
+	}
+
+	auto context = globals::d3d::context;
+	globals::profiler->BeginPass("Upscaling::ComposeUIForDLSSG");
+
+	// The UI (vanilla interface and the CS overlay) was just drawn with the UI buffer bound as the
+	// render target. D3D11 nulls an SRV whose resource is still bound for output, so the composite
+	// would read an empty UI; unbind the outputs for the dispatch and restore them afterwards.
+	ID3D11RenderTargetView* savedRTVs[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT]{};
+	ID3D11DepthStencilView* savedDSV = nullptr;
+	context->OMGetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, savedRTVs, &savedDSV);
+	context->OMSetRenderTargets(0, nullptr, nullptr);
+
+	ID3D11ShaderResourceView* srvs[2] = { scene->srv, ui->srv };
+	context->CSSetShaderResources(0, 2, srvs);
+	context->CSSetUnorderedAccessViews(0, 1, &composed->uav, nullptr);
+	context->CSSetShader(composeUICS.get(), nullptr, 0);
+
+	const auto& desc = dx12SwapChain.swapChainDesc;
+	context->Dispatch((desc.Width + 7) / 8, (desc.Height + 7) / 8, 1);
+
+	ID3D11ShaderResourceView* nullSrvs[2] = {};
+	ID3D11UnorderedAccessView* nullUav = nullptr;
+	context->CSSetShaderResources(0, 2, nullSrvs);
+	context->CSSetUnorderedAccessViews(0, 1, &nullUav, nullptr);
+	context->CSSetShader(nullptr, nullptr, 0);
+
+	context->OMSetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, savedRTVs, savedDSV);
+	for (auto* rtv : savedRTVs) {
+		if (rtv)
+			rtv->Release();
+	}
+	if (savedDSV)
+		savedDSV->Release();
+
+	globals::profiler->EndPass();
+	return true;
 }
 
 bool Upscaling::CopySharedD3D12Resources()
@@ -1329,7 +1570,15 @@ bool Upscaling::IsFrameGenerationDx12PathActive() const
 
 bool Upscaling::IsFrameGenerationActive() const
 {
-	return IsFrameGenerationDx12PathActive() && settings.frameGenerationMode && fidelityFX.isFrameGenActive;
+	const bool providerActive = dlssgSwapChainActive ? streamline.dlssgStatus.active : fidelityFX.isFrameGenActive;
+	return IsFrameGenerationDx12PathActive() && settings.frameGenerationMode && providerActive;
+}
+
+float Upscaling::GetFrameGenerationMultiplier() const
+{
+	if (dlssgSwapChainActive && streamline.dlssgStatus.active && streamline.dlssgStatus.framesPresented > 0)
+		return static_cast<float>(streamline.dlssgStatus.framesPresented);
+	return 2.0f;
 }
 
 bool Upscaling::ShouldPrepareFrameGeneration() const
@@ -1360,11 +1609,11 @@ bool Upscaling::IsUpscalingActive() const
 }
 
 // Unified interface methods
-void Upscaling::LoadUpscalingSDKs()
+void Upscaling::LoadUpscalingSDKs(bool a_requestDLSSG)
 {
 	// Initialize upscaling SDK components during plugin startup
 	// This ensures all SDKs are available before any D3D device creation
-	streamline.LoadInterposer();
+	streamline.LoadInterposer(a_requestDLSSG);
 	fidelityFX.LoadFFX();  // Only for frame generation now
 }
 
@@ -1477,11 +1726,16 @@ void Upscaling::Upscale()
 		context->CSSetConstantBuffers(0, 1, &upscalingBuffer);
 
 		// u2 (MotionVectorOutput): DLSS only — 5x5 dilated MVec for ghosting reduction.
+		// u3 (DepthOutput): DLSS on D3D12 reads depth as typed R32_FLOAT from a texture shared with D3D12.
+		ID3D11UnorderedAccessView* depthOutputUAV = nullptr;
+		if (upscaleMethod == UpscaleMethod::kDLSS && streamline.UsesD3D12Upscale())
+			depthOutputUAV = streamline.GetD3D12DepthUAV();
+
 		ID3D11UnorderedAccessView* uavs[4] = {
 			reactiveMaskTexture->uav.get(),
 			transparencyCompositionMaskTexture->uav.get(),
 			(upscaleMethod == UpscaleMethod::kDLSS) ? motionVectorCopyTexture->uav.get() : nullptr,
-			nullptr
+			depthOutputUAV
 		};
 		context->CSSetUnorderedAccessViews(0, ARRAYSIZE(uavs), uavs, nullptr);
 
@@ -1734,6 +1988,12 @@ void Upscaling::ApplySharpening()
 
 void Upscaling::Main_UpdateJitter::thunk(RE::BSGraphics::State* a_state)
 {
+	// Rendering of the frame starts here; DLSS-G paces frames from these Reflex markers.
+	if (globals::features::upscaling.dlssgSwapChainActive) {
+		globals::features::upscaling.streamline.SetPCLMarker(sl::PCLMarker::eSimulationEnd);
+		globals::features::upscaling.streamline.SetPCLMarker(sl::PCLMarker::eRenderSubmitStart);
+	}
+
 	globals::features::upscaling.ConfigureTAA();
 	func(a_state);
 	globals::features::upscaling.ConfigureUpscaling(a_state);

@@ -48,6 +48,19 @@ public:
 		kDLSS
 	};
 
+	/** @brief Which frame-generation technology the D3D12 proxy swap chain uses. */
+	enum class FrameGenerationBackend : uint
+	{
+		kAuto,   ///< NVIDIA DLSS Frame Generation when its runtime files are present on an NVIDIA GPU, else AMD FSR
+		kFSR,    ///< AMD FSR Frame Generation
+		kDLSSG,  ///< NVIDIA DLSS Frame Generation, falling back to AMD FSR when unavailable
+		kCount
+	};
+
+	/** @brief Lowest and highest DLSS Frame Generation multiplier (rendered frame plus generated frames). */
+	static constexpr uint kDLSSGMinMultiplier = 2;
+	static constexpr uint kDLSSGMaxMultiplier = 6;
+
 	struct Settings
 	{
 		uint upscaleMethod = (uint)UpscaleMethod::kDLSS;
@@ -57,6 +70,10 @@ public:
 		uint frameGenerationMode = 1;
 		uint frameGenerationForceEnable = 0;
 		bool frameGenerationAllowInMenus = false;
+		uint frameGenerationBackend = (uint)FrameGenerationBackend::kAuto;
+		uint dlssgMultiplier = kDLSSGMinMultiplier;  // Requested; capped each frame at what Streamline reports
+		bool dlssgDynamic = false;
+		float dlssgTargetFps = 0.0f;  // Dynamic MFG target; 0 = display refresh rate
 		uint streamlineLogLevel = 0;  // 0=Off, 1=Default, 2=Verbose
 		float sharpnessFSR = 0.0f;
 		bool sharpnessEnabledDLSS = false;
@@ -92,6 +109,8 @@ public:
 	bool lowRefreshRate = false;
 	bool fidelityFXMissing = false;
 	bool d3d12SwapChainActive = false;
+	/** True when the D3D12 proxy swap chain was created through Streamline for DLSS Frame Generation. */
+	bool dlssgSwapChainActive = false;
 	// Set by Main_PostProcessing when frame-generation inputs were copied; cleared after Present.
 	bool frameGenerationPrepared = false;
 
@@ -103,6 +122,8 @@ public:
 	// FG FPS Measurement for Overlay
 	bool IsFrameGenerationDx12PathActive() const;
 	bool IsFrameGenerationActive() const;
+	/** @brief Frames presented per rendered frame while frame generation runs: DLSS-G reports it, FSR-FG always doubles. */
+	float GetFrameGenerationMultiplier() const;
 	/** @brief Returns whether settings and menu state permit preparing frame-generation inputs this frame. */
 	bool ShouldPrepareFrameGeneration() const;
 	/** @brief Returns the frame-generation decision made in post-processing, held until the frame is presented. */
@@ -111,6 +132,8 @@ public:
 
 	// Feature interface overrides
 	virtual void DrawSettings() override;
+	/** @brief Draws the frame-generation backend choice and the DLSS Frame Generation multiplier controls. */
+	void DrawFrameGenerationBackendSettings();
 	virtual bool HasDebugSection() const override { return true; }
 	virtual void DrawDebugSection() override;
 	virtual void SaveSettings(json& o_json) override;
@@ -208,8 +231,26 @@ public:
 
 	static double GetRefreshRate(HWND a_window);
 
+	/** @brief Resolves the configured backend for this adapter; kAuto never comes back. */
+	FrameGenerationBackend ResolveFrameGenerationBackend(IDXGIAdapter* a_adapter) const;
+
+	/**
+	 * @brief Composites the separate UI buffer over the HUD-less scene into the DLSS-G present buffer.
+	 *
+	 * DLSS Frame Generation receives the final image through the swap chain and the HUD-less scene and UI
+	 * as tagged inputs, so the presented frame must already contain the UI.
+	 * @return False when the shader or buffers are unavailable; the HUD-less scene is presented then.
+	 */
+	bool ComposeUIForDLSSG();
+
+	winrt::com_ptr<ID3D11ComputeShader> composeUICS;
+
 	// Unified interface methods - external code should use these instead of direct access
-	void LoadUpscalingSDKs();  // Loads all SDKs at once
+	/**
+	 * @brief Loads Streamline and FidelityFX before the D3D11 device exists.
+	 * @param a_requestDLSSG Start Streamline on D3D12 with DLSS Frame Generation instead of on D3D11.
+	 */
+	void LoadUpscalingSDKs(bool a_requestDLSSG);
 	HANDLE GetFrameLatencyWaitableObject() const;
 
 	// Backend interface methods

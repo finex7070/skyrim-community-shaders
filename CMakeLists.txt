@@ -584,6 +584,17 @@ endif()
 # #######################################################################################################################
 # # Automatic deployment
 # #######################################################################################################################
+# The package ships no NVIDIA DLLs; users provide Streamline and NGX themselves.
+foreach(_nvidia_check_dir IN ITEMS "${CMAKE_SOURCE_DIR}/package" "${CMAKE_SOURCE_DIR}/features")
+    execute_process(
+        COMMAND ${CMAKE_COMMAND} -DCHECK_DIR=${_nvidia_check_dir} -P "${CMAKE_SOURCE_DIR}/cmake/CheckNoNvidiaBinaries.cmake"
+        RESULT_VARIABLE _nvidia_check_result
+    )
+    if(NOT _nvidia_check_result EQUAL 0)
+        message(FATAL_ERROR "NVIDIA binary check failed for ${_nvidia_check_dir}")
+    endif()
+endforeach()
+
 file(GLOB FEATURE_PATHS LIST_DIRECTORIES true ${CMAKE_SOURCE_DIR}/features/*)
 # Drop empty leftover feature dirs (e.g. after a rename) so they do not create
 # Package-* targets or get copied into AIO / install trees as empty folders.
@@ -974,10 +985,14 @@ if(AUTO_PLUGIN_DEPLOYMENT OR AIO_ZIP_TO_DIST)
         COMMAND
             ${CMAKE_COMMAND} -E make_directory "${AIO_DIR}/Shaders"
             ${_shader_copy_cmds}
+        COMMAND
+            ${CMAKE_COMMAND} -DCHECK_DIR=${AIO_DIR} -P
+            "${CMAKE_SOURCE_DIR}/cmake/CheckNoNvidiaBinaries.cmake"
         COMMAND ${CMAKE_COMMAND} -E touch copy_shaders.stamp
         DEPENDS
             ${_shader_copy_inputs}
             ${CMAKE_SOURCE_DIR}/cmake/CleanupStaleEntries.cmake
+            ${CMAKE_SOURCE_DIR}/cmake/CheckNoNvidiaBinaries.cmake
         COMMENT "Copying changed shaders into AIO/Shaders"
     )
 

@@ -62,6 +62,8 @@ class DX12SwapChain
 {
 public:
 	winrt::com_ptr<ID3D12Device> d3d12Device;
+	/** Streamline proxy of d3d12Device; only used for the calls Streamline intercepts (CreateCommandQueue). */
+	winrt::com_ptr<ID3D12Device> d3d12DeviceProxy;
 	winrt::com_ptr<ID3D12CommandQueue> commandQueue;
 	winrt::com_ptr<ID3D12CommandAllocator> commandAllocators[2];
 	winrt::com_ptr<ID3D12GraphicsCommandList4> commandLists[2];
@@ -72,6 +74,8 @@ public:
 
 	WrappedResource* swapChainBufferWrapped;
 	WrappedResource* uiBufferWrapped;
+	/** Scene with UI composited, copied to the back buffer while DLSS Frame Generation is on. */
+	WrappedResource* composedBufferWrapped = nullptr;
 
 	// D3D12 interop resources for frame generation
 	WrappedResource* depthBufferShared12 = nullptr;
@@ -96,8 +100,35 @@ public:
 
 	DXGISwapChainProxy* swapChainProxy = nullptr;
 
-	void CreateD3D12Device(IDXGIAdapter* a_adapter);
+	// D3D12 command recording for DLSS Super Resolution while DLSS Frame Generation owns the swap chain.
+	static constexpr UINT kUpscaleSlots = 2;
+	winrt::com_ptr<ID3D12CommandAllocator> upscaleAllocators[kUpscaleSlots];
+	winrt::com_ptr<ID3D12GraphicsCommandList4> upscaleLists[kUpscaleSlots];
+	UINT64 upscaleSlotFenceValues[kUpscaleSlots] = { 0, 0 };
+	UINT upscaleSlot = 0;
+
+	/**
+	 * @brief Creates the D3D12 device and queues; binds Streamline to the device when it runs in D3D12 mode.
+	 * @return True when the swap chain should be created through Streamline for DLSS Frame Generation.
+	 */
+	bool CreateD3D12Device(IDXGIAdapter* a_adapter);
+	/** @brief Creates the swap chain through Streamline's DXGI factory proxy so DLSS-G can present generated frames. */
+	void CreateStreamlineSwapChain(IDXGIFactory4* a_factory, HWND a_window);
+	/** @brief Creates the swap chain through FidelityFX so FSR Frame Generation can present generated frames. */
+	void CreateFidelityFXSwapChain(IDXGIFactory4* a_factory, HWND a_window);
 	void CreateSwapChain(IDXGIAdapter* adapter, DXGI_SWAP_CHAIN_DESC swapChainDesc);
+
+	/** @brief Returns whether D3D12 work can run between D3D11 passes (device, queue and shared fence exist). */
+	bool CanRunD3D12Upscale() const;
+	/**
+	 * @brief Makes the D3D12 queue wait for the D3D11 work submitted so far and opens a command list.
+	 * @return Command list to record into; submit it with EndD3D12Upscale().
+	 */
+	ID3D12GraphicsCommandList* BeginD3D12Upscale();
+	/** @brief Executes the command list from BeginD3D12Upscale() and makes D3D11 wait for its results. */
+	void EndD3D12Upscale();
+	/** @brief Blocks until every submitted D3D12 upscale command list has finished, before its resources are released. */
+	void WaitForD3D12UpscaleIdle();
 
 	void CreateInterop();
 	void RecreateWrappedResources(const DXGI_SWAP_CHAIN_DESC1& desc);

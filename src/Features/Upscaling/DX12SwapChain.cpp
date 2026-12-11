@@ -9,9 +9,47 @@
 #include "FidelityFX.h"
 #include "Streamline.h"
 
-void DX12SwapChain::CreateD3D12Device(IDXGIAdapter* a_adapter)
+bool DX12SwapChain::CreateD3D12Device(IDXGIAdapter* a_adapter)
 {
 	DX::ThrowIfFailed(D3D12CreateDevice(a_adapter, D3D_FEATURE_LEVEL_12_0, IID_PPV_ARGS(&d3d12Device)));
+
+	// Streamline in D3D12 mode serves DLSS Frame Generation and DLSS Super Resolution on this device.
+	// Support is only known once the device is bound. Without DLSS-G the FidelityFX swap chain does
+	// frame generation while DLSS keeps upscaling here; with neither, Streamline is shut down.
+	auto& streamline = globals::features::upscaling.streamline;
+	bool useStreamline = false;
+	if (streamline.initialized && streamline.d3d12Mode) {
+		bool deviceBound = false;
+		if (SL_FAILED(result, streamline.slSetD3DDevice(d3d12Device.get()))) {
+			logger::error("[DX12SwapChain] slSetD3DDevice failed: {}", magic_enum::enum_name(result));
+		} else {
+			deviceBound = true;
+			streamline.CheckFeatures(a_adapter);
+			streamline.PostDevice();
+			useStreamline = streamline.featureDLSSG;
+		}
+
+		if (useStreamline) {
+			// Streamline intercepts CreateCommandQueue to learn the presenting queue; every other call
+			// goes to the native device.
+			ID3D12Device* proxyDevice = d3d12Device.get();
+			proxyDevice->AddRef();
+			if (streamline.UpgradeInterface(reinterpret_cast<void**>(&proxyDevice)))
+				d3d12DeviceProxy.attach(proxyDevice);
+			else {
+				proxyDevice->Release();
+				useStreamline = false;
+				streamline.featureDLSSG = false;
+			}
+		}
+
+		if (!useStreamline) {
+			if (deviceBound && streamline.featureDLSS)
+				logger::info("[DX12SwapChain] DLSS Frame Generation unavailable; AMD FSR Frame Generation with DLSS Super Resolution on D3D12");
+			else
+				streamline.ShutdownAfterFailedDLSSG();
+		}
+	}
 
 	D3D12_COMMAND_QUEUE_DESC queueDesc = {};
 	queueDesc.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
@@ -19,18 +57,27 @@ void DX12SwapChain::CreateD3D12Device(IDXGIAdapter* a_adapter)
 	queueDesc.Priority = D3D12_COMMAND_QUEUE_PRIORITY_NORMAL;
 	queueDesc.NodeMask = 0;
 
-	DX::ThrowIfFailed(d3d12Device->CreateCommandQueue(&queueDesc, IID_PPV_ARGS(&commandQueue)));
+	ID3D12Device* queueDevice = useStreamline ? d3d12DeviceProxy.get() : d3d12Device.get();
+	DX::ThrowIfFailed(queueDevice->CreateCommandQueue(&queueDesc, IID_PPV_ARGS(&commandQueue)));
 
 	for (int i = 0; i < 2; i++) {
 		DX::ThrowIfFailed(d3d12Device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&commandAllocators[i])));
 		DX::ThrowIfFailed(d3d12Device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, commandAllocators[i].get(), nullptr, IID_PPV_ARGS(&commandLists[i])));
 		commandLists[i]->Close();
 	}
+
+	for (UINT i = 0; i < kUpscaleSlots; i++) {
+		DX::ThrowIfFailed(d3d12Device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&upscaleAllocators[i])));
+		DX::ThrowIfFailed(d3d12Device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, upscaleAllocators[i].get(), nullptr, IID_PPV_ARGS(&upscaleLists[i])));
+		upscaleLists[i]->Close();
+	}
+
+	return useStreamline;
 }
 
 void DX12SwapChain::CreateSwapChain(IDXGIAdapter* adapter, DXGI_SWAP_CHAIN_DESC a_swapChainDesc)
 {
-	CreateD3D12Device(adapter);
+	const bool useStreamline = CreateD3D12Device(adapter);
 
 	winrt::com_ptr<IDXGIFactory4> dxgiFactory;
 	DX::ThrowIfFailed(adapter->GetParent(IID_PPV_ARGS(dxgiFactory.put())));
@@ -69,20 +116,12 @@ void DX12SwapChain::CreateSwapChain(IDXGIAdapter* adapter, DXGI_SWAP_CHAIN_DESC 
 	swapChainDesc.SwapEffect = a_swapChainDesc.SwapEffect;
 	swapChainDesc.Flags = a_swapChainDesc.Flags;
 
-	ffx::CreateContextDescFrameGenerationSwapChainForHwndDX12 ffxSwapChainDesc{};
-
-	ffxSwapChainDesc.desc = &swapChainDesc;
-	ffxSwapChainDesc.dxgiFactory = dxgiFactory.get();
-	ffxSwapChainDesc.fullscreenDesc = nullptr;
-	ffxSwapChainDesc.gameQueue = commandQueue.get();
-	ffxSwapChainDesc.hwnd = a_swapChainDesc.OutputWindow;
-	ffxSwapChainDesc.swapchain = &swapChain;
-
-	auto& fidelityFX = globals::features::upscaling.fidelityFX;
-
-	if (ffx::CreateContext(fidelityFX.swapChainContext, nullptr, ffxSwapChainDesc) != ffx::ReturnCode::Ok) {
-		logger::critical("[FidelityFX] Failed to create swap chain context!");
-	}
+	auto& upscaling = globals::features::upscaling;
+	upscaling.dlssgSwapChainActive = useStreamline;
+	if (useStreamline)
+		CreateStreamlineSwapChain(dxgiFactory.get(), a_swapChainDesc.OutputWindow);
+	else
+		CreateFidelityFXSwapChain(dxgiFactory.get(), a_swapChainDesc.OutputWindow);
 
 	DX::ThrowIfFailed(swapChain->GetBuffer(0, IID_PPV_ARGS(&swapChainBuffers[0])));
 	DX::ThrowIfFailed(swapChain->GetBuffer(1, IID_PPV_ARGS(&swapChainBuffers[1])));
@@ -95,7 +134,48 @@ void DX12SwapChain::CreateSwapChain(IDXGIAdapter* adapter, DXGI_SWAP_CHAIN_DESC 
 	// Only set HDR color space if not falling back to SDR format
 	SetColorSpace(enableHDR && !fallbackUsed);
 
-	fidelityFX.SetupFrameGeneration();
+	if (!useStreamline)
+		upscaling.fidelityFX.SetupFrameGeneration();
+}
+
+void DX12SwapChain::CreateStreamlineSwapChain(IDXGIFactory4* a_factory, HWND a_window)
+{
+	auto& streamline = globals::features::upscaling.streamline;
+
+	// Every CreateSwapChain* call must go through Streamline's factory proxy; the resulting swap
+	// chain is Streamline's proxy, which owns the back buffers DLSS-G presents from.
+	IDXGIFactory4* proxyFactory = a_factory;
+	proxyFactory->AddRef();
+	if (!streamline.UpgradeInterface(reinterpret_cast<void**>(&proxyFactory))) {
+		proxyFactory->Release();
+		logger::critical("[DX12SwapChain] Could not obtain Streamline's DXGI factory proxy");
+		DX::ThrowIfFailed(E_FAIL);
+	}
+	winrt::com_ptr<IDXGIFactory4> factory;
+	factory.attach(proxyFactory);
+
+	winrt::com_ptr<IDXGISwapChain1> swapChain1;
+	DX::ThrowIfFailed(factory->CreateSwapChainForHwnd(commandQueue.get(), a_window, &swapChainDesc, nullptr, nullptr, swapChain1.put()));
+	DX::ThrowIfFailed(swapChain1->QueryInterface(IID_PPV_ARGS(&swapChain)));
+	logger::info("[DX12SwapChain] Swap chain created through Streamline for DLSS Frame Generation");
+}
+
+void DX12SwapChain::CreateFidelityFXSwapChain(IDXGIFactory4* a_factory, HWND a_window)
+{
+	ffx::CreateContextDescFrameGenerationSwapChainForHwndDX12 ffxSwapChainDesc{};
+
+	ffxSwapChainDesc.desc = &swapChainDesc;
+	ffxSwapChainDesc.dxgiFactory = a_factory;
+	ffxSwapChainDesc.fullscreenDesc = nullptr;
+	ffxSwapChainDesc.gameQueue = commandQueue.get();
+	ffxSwapChainDesc.hwnd = a_window;
+	ffxSwapChainDesc.swapchain = &swapChain;
+
+	auto& fidelityFX = globals::features::upscaling.fidelityFX;
+
+	if (ffx::CreateContext(fidelityFX.swapChainContext, nullptr, ffxSwapChainDesc) != ffx::ReturnCode::Ok) {
+		logger::critical("[FidelityFX] Failed to create swap chain context!");
+	}
 }
 
 void DX12SwapChain::CreateInterop()
@@ -131,10 +211,19 @@ void DX12SwapChain::RecreateWrappedResources(const DXGI_SWAP_CHAIN_DESC1& desc)
 	texDesc11.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
 	auto newUiBuffer = std::make_unique<WrappedResource>(texDesc11, d3d11Device.get(), d3d12Device.get());
 
+	std::unique_ptr<WrappedResource> newComposedBuffer;
+	if (globals::features::upscaling.dlssgSwapChainActive) {
+		texDesc11.Format = desc.Format;
+		texDesc11.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS;
+		newComposedBuffer = std::make_unique<WrappedResource>(texDesc11, d3d11Device.get(), d3d12Device.get());
+	}
+
 	delete swapChainBufferWrapped;
 	delete uiBufferWrapped;
+	delete composedBufferWrapped;
 	swapChainBufferWrapped = newSwapChainBuffer.release();
 	uiBufferWrapped = newUiBuffer.release();
+	composedBufferWrapped = newComposedBuffer.release();
 
 	const float clearColor[4]{};
 	d3d11Context->ClearRenderTargetView(swapChainBufferWrapped->rtv, clearColor);
@@ -179,7 +268,8 @@ HRESULT DX12SwapChain::ResizeBuffers(UINT bufferCount, UINT width, UINT height, 
 	// DXGI defines zero as "preserve the current buffer count". FidelityFX's
 	// frame-generation swap-chain stores the supplied value verbatim and uses it
 	// as its replacement-buffer count, so forwarding zero leaves it with no valid
-	// source resource at the next Present.
+	// source resource at the next Present. Streamline's swap chain gets the same
+	// explicit count.
 	const UINT effectiveBufferCount = bufferCount ? bufferCount : swapChainDesc.BufferCount;
 	if (!bufferCount)
 		logger::warn("[FidelityFX] Normalized ResizeBuffers count from 0 to {} to preserve replacement buffers", effectiveBufferCount);
@@ -188,7 +278,12 @@ HRESULT DX12SwapChain::ResizeBuffers(UINT bufferCount, UINT width, UINT height, 
 		return DXGI_ERROR_UNSUPPORTED;
 	}
 
-	// These references are to FidelityFX replacement buffers. They must not keep
+	// DLSS-G must be off with no tagged inputs while the swap chain resizes.
+	auto& upscaling = globals::features::upscaling;
+	if (upscaling.dlssgSwapChainActive)
+		upscaling.streamline.DisableDLSSG();
+
+	// These references are to the frame-generation provider's replacement buffers. They must not keep
 	// the old generation alive across the provider's resize, and must be refreshed
 	// before CS records another copy.
 	swapChainBuffers[0] = nullptr;
@@ -215,6 +310,51 @@ HRESULT DX12SwapChain::ResizeBuffers(UINT bufferCount, UINT width, UINT height, 
 	return S_OK;
 }
 
+bool DX12SwapChain::CanRunD3D12Upscale() const
+{
+	return d3d12Device && commandQueue && d3d12Fence && d3d11Fence && d3d11Context && upscaleLists[0];
+}
+
+ID3D12GraphicsCommandList* DX12SwapChain::BeginD3D12Upscale()
+{
+	// Same handoff as Present: D3D12 reads what the D3D11 renderer has written this frame.
+	fenceValue++;
+	DX::ThrowIfFailed(d3d11Context->Signal(d3d11Fence.get(), fenceValue));
+	DX::ThrowIfFailed(commandQueue->Wait(d3d12Fence.get(), fenceValue));
+
+	upscaleSlot = (upscaleSlot + 1) % kUpscaleSlots;
+	if (upscaleSlotFenceValues[upscaleSlot])
+		DX::ThrowIfFailed(d3d12Fence->SetEventOnCompletion(upscaleSlotFenceValues[upscaleSlot], nullptr));
+	DX::ThrowIfFailed(upscaleAllocators[upscaleSlot]->Reset());
+	DX::ThrowIfFailed(upscaleLists[upscaleSlot]->Reset(upscaleAllocators[upscaleSlot].get(), nullptr));
+	return upscaleLists[upscaleSlot].get();
+}
+
+void DX12SwapChain::EndD3D12Upscale()
+{
+	auto* list = upscaleLists[upscaleSlot].get();
+	DX::ThrowIfFailed(list->Close());
+	ID3D12CommandList* lists[] = { list };
+	commandQueue->ExecuteCommandLists(1, lists);
+
+	// D3D11 continues with the upscaled image only once D3D12 has written it.
+	fenceValue++;
+	DX::ThrowIfFailed(commandQueue->Signal(d3d12Fence.get(), fenceValue));
+	upscaleSlotFenceValues[upscaleSlot] = fenceValue;
+	DX::ThrowIfFailed(d3d11Context->Wait(d3d11Fence.get(), fenceValue));
+}
+
+void DX12SwapChain::WaitForD3D12UpscaleIdle()
+{
+	if (!d3d12Fence)
+		return;
+	for (auto& value : upscaleSlotFenceValues) {
+		if (value)
+			DX::ThrowIfFailed(d3d12Fence->SetEventOnCompletion(value, nullptr));
+		value = 0;
+	}
+}
+
 HRESULT DX12SwapChain::Present(UINT SyncInterval, UINT Flags)
 {
 	auto& upscaling = globals::features::upscaling;
@@ -231,6 +371,12 @@ HRESULT DX12SwapChain::Present(UINT SyncInterval, UINT Flags)
 
 	bool isHDR = hdr && hdr->settings.enableHDR;
 
+	// DLSS-G takes the final image from the back buffer and the HUD-less scene and UI as separate
+	// inputs, so the UI is composited here on D3D11, before the fence hands the frame to D3D12.
+	const bool useDLSSG = upscaling.dlssgSwapChainActive;
+	const bool useFrameGeneration = upscaling.ShouldUseFrameGenerationThisFrame();
+	const bool presentComposed = useDLSSG && useFrameGeneration && upscaling.ComposeUIForDLSSG();
+
 	// Wait for D3D11 to finish (includes ApplyHDR scene encoding AND UIBrightnessCS)
 	fenceValue++;
 	DX::ThrowIfFailed(d3d11Context->Signal(d3d11Fence.get(), fenceValue));
@@ -244,7 +390,7 @@ HRESULT DX12SwapChain::Present(UINT SyncInterval, UINT Flags)
 
 	// Copy shared texture to swap chain buffer
 	{
-		auto fakeSwapChain = swapChainBufferWrapped->resource.get();
+		auto fakeSwapChain = presentComposed ? composedBufferWrapped->resource.get() : swapChainBufferWrapped->resource.get();
 		auto realSwapChain = swapChainBuffers[frameIndex].get();
 		{
 			const D3D12_RESOURCE_BARRIER barriers[] = {
@@ -265,15 +411,37 @@ HRESULT DX12SwapChain::Present(UINT SyncInterval, UINT Flags)
 		}
 	}
 
-	upscaling.fidelityFX.Present(upscaling.ShouldUseFrameGenerationThisFrame(), isHDR);
+	if (useDLSSG) {
+		const auto screenSize = float2{ (float)globals::game::graphicsState->screenWidth, (float)globals::game::graphicsState->screenHeight };
+		const auto renderSize = screenSize * upscaling.resolutionScale;
+
+		Streamline::DLSSGInputs inputs{};
+		inputs.depth = depthBufferShared12 ? depthBufferShared12->resource.get() : nullptr;
+		inputs.motionVectors = motionVectorBufferShared12 ? motionVectorBufferShared12->resource.get() : nullptr;
+		inputs.hudless = swapChainBufferWrapped->resource.get();
+		inputs.ui = presentComposed ? uiBufferWrapped->resource.get() : nullptr;
+		inputs.renderExtent = { 0, 0, static_cast<uint32_t>(renderSize.x), static_cast<uint32_t>(renderSize.y) };
+		inputs.displayExtent = { 0, 0, swapChainDesc.Width, swapChainDesc.Height };
+		upscaling.streamline.PrepareDLSSGPresent(commandLists[frameIndex].get(), useFrameGeneration, inputs);
+	} else {
+		upscaling.fidelityFX.Present(useFrameGeneration, isHDR);
+	}
 
 	DX::ThrowIfFailed(commandLists[frameIndex]->Close());
 
 	ID3D12CommandList* commandListsToExecute[] = { commandLists[frameIndex].get() };
 	commandQueue->ExecuteCommandLists(1, commandListsToExecute);
 
+	if (useDLSSG) {
+		upscaling.streamline.SetPCLMarker(sl::PCLMarker::eRenderSubmitEnd);
+		upscaling.streamline.SetPCLMarker(sl::PCLMarker::ePresentStart);
+	}
+
 	// Present the frame
 	DX::ThrowIfFailed(swapChain->Present(SyncInterval, Flags));
+
+	if (useDLSSG)
+		upscaling.streamline.SetPCLMarker(sl::PCLMarker::ePresentEnd);
 
 	// Wait for D3D12 to finish
 	fenceValue++;
@@ -287,8 +455,9 @@ HRESULT DX12SwapChain::Present(UINT SyncInterval, UINT Flags)
 	float clearColor[4]{ 0, 0, 0, 0 };
 	d3d11Context->ClearRenderTargetView(uiBufferWrapped->rtv, clearColor);
 
-	// If VSync is disabled, use frame limiter to prevent tearing and optimise pacing
-	if (SyncInterval == 0)
+	// If VSync is disabled, use frame limiter to prevent tearing and optimise pacing.
+	// DLSS-G paces frames itself through Reflex.
+	if (SyncInterval == 0 && !useDLSSG)
 		upscaling.FrameLimiter();
 
 	// The next frame decides frame generation again in Main_PostProcessing.

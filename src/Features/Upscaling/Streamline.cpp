@@ -75,11 +75,23 @@ void LoggingCallback(sl::LogType type, const char* msg)
 
 std::vector<std::pair<std::string, std::string>> Streamline::dllVersions = {};
 
-void Streamline::LoadInterposer()
+void Streamline::LoadInterposer(bool a_requestDLSSG)
 {
 	triedInitialization = true;
 
-	std::wstring interposerPath = std::wstring(Streamline::PluginDir) + L"\\sl.interposer.dll";
+	// Picks the user-provided Streamline-DLSSG folder when it holds a complete, version-consistent
+	// Streamline set, otherwise the folder Community Shaders installs its Streamline files in.
+	runtime.Scan();
+	runtime.Log();
+
+	// DLSS Frame Generation only exists on D3D12, and Streamline serves one graphics API per process,
+	// so the whole SDK moves to the D3D12 proxy device when frame generation goes through DLSS-G.
+	d3d12Mode = a_requestDLSSG && runtime.FrameGenerationFilesAvailable();
+	if (a_requestDLSSG && !d3d12Mode)
+		logger::info("[Streamline] DLSS Frame Generation requested, but sl.dlss_g.dll / nvngx_dlssg.dll are missing; using AMD FSR Frame Generation");
+	logger::info("[Streamline] Initializing for {}", d3d12Mode ? "D3D12 (DLSS Frame Generation)" : "D3D11 (DLSS Super Resolution)");
+
+	std::wstring interposerPath = std::wstring(PluginDir()) + L"\\sl.interposer.dll";
 	interposer = LoadLibraryW(interposerPath.c_str());
 	if (interposer == nullptr) {
 		DWORD errorCode = GetLastError();
@@ -90,7 +102,7 @@ void Streamline::LoadInterposer()
 	}
 
 	// Dynamically log all DLL versions in the Streamline plugin directory
-	std::filesystem::path pluginDir = std::filesystem::path(Streamline::PluginDir);
+	std::filesystem::path pluginDir = std::filesystem::path(PluginDir());
 	Streamline::dllVersions = Util::EnumerateDllVersions(pluginDir);
 	for (const auto& [name, versionStr] : Streamline::dllVersions)
 		logger::info("[Streamline] {} version: {}", name, versionStr);
@@ -99,10 +111,13 @@ void Streamline::LoadInterposer()
 
 	sl::Preferences pref;
 
-	sl::Feature featuresToLoad[] = { sl::kFeatureDLSS, sl::kFeatureReflex, sl::kFeaturePCL };
+	// DLSS-G needs Reflex and PCL for frame pacing. In D3D12 mode DLSS Super Resolution runs on the D3D12
+	// device too, on copies of its D3D11 inputs.
+	static sl::Feature featuresToLoadD3D11[] = { sl::kFeatureDLSS, sl::kFeatureReflex, sl::kFeaturePCL };
+	static sl::Feature featuresToLoadD3D12[] = { sl::kFeatureDLSS_G, sl::kFeatureDLSS, sl::kFeatureReflex, sl::kFeaturePCL };
 
-	pref.featuresToLoad = featuresToLoad;
-	pref.numFeaturesToLoad = _countof(featuresToLoad);
+	pref.featuresToLoad = d3d12Mode ? featuresToLoadD3D12 : featuresToLoadD3D11;
+	pref.numFeaturesToLoad = d3d12Mode ? static_cast<uint32_t>(std::size(featuresToLoadD3D12)) : static_cast<uint32_t>(std::size(featuresToLoadD3D11));
 
 	// Set log level from settings
 	switch (globals::features::upscaling.settings.streamlineLogLevel) {
@@ -120,9 +135,9 @@ void Streamline::LoadInterposer()
 	pref.logMessageCallback = LoggingCallback;
 	pref.showConsole = false;
 	std::error_code pluginPathError;
-	auto pluginDirAbsolute = std::filesystem::absolute(std::filesystem::path(Streamline::PluginDir), pluginPathError);
+	auto pluginDirAbsolute = std::filesystem::absolute(std::filesystem::path(PluginDir()), pluginPathError);
 	if (pluginPathError)
-		pluginDirAbsolute = std::filesystem::path(Streamline::PluginDir);
+		pluginDirAbsolute = std::filesystem::path(PluginDir());
 	static std::wstring pluginDirAbsoluteW;
 	pluginDirAbsoluteW = pluginDirAbsolute.wstring();
 	static const wchar_t* pluginPaths[1]{};
@@ -135,8 +150,10 @@ void Streamline::LoadInterposer()
 	pref.engineVersion = "1.0.0";
 	pref.projectId = "f8776929-c969-43bd-ac2b-294b4de58aac";
 
-	pref.renderAPI = sl::RenderAPI::eD3D11;
-	pref.flags = sl::PreferenceFlags::eUseManualHooking;
+	pref.renderAPI = d3d12Mode ? sl::RenderAPI::eD3D12 : sl::RenderAPI::eD3D11;
+	// Frame-based tagging binds every resource tag to the frame token that also carries the
+	// constants, which DLSS Frame Generation requires; slSetTag without a token is deprecated.
+	pref.flags = sl::PreferenceFlags::eUseManualHooking | sl::PreferenceFlags::eUseFrameBasedResourceTagging;
 
 	// Hook up all of the functions exported by the SL Interposer Library
 	slInit = (PFun_slInit*)GetProcAddress(interposer, "slInit");
@@ -147,7 +164,7 @@ void Streamline::LoadInterposer()
 	slEvaluateFeature = (PFun_slEvaluateFeature*)GetProcAddress(interposer, "slEvaluateFeature");
 	slAllocateResources = (PFun_slAllocateResources*)GetProcAddress(interposer, "slAllocateResources");
 	slFreeResources = (PFun_slFreeResources*)GetProcAddress(interposer, "slFreeResources");
-	slSetTag = (PFun_slSetTag*)GetProcAddress(interposer, "slSetTag");
+	slSetTagForFrame = (PFun_slSetTagForFrame*)GetProcAddress(interposer, "slSetTagForFrame");
 	slGetFeatureRequirements = (PFun_slGetFeatureRequirements*)GetProcAddress(interposer, "slGetFeatureRequirements");
 	slGetFeatureVersion = (PFun_slGetFeatureVersion*)GetProcAddress(interposer, "slGetFeatureVersion");
 	slUpgradeInterface = (PFun_slUpgradeInterface*)GetProcAddress(interposer, "slUpgradeInterface");
@@ -159,9 +176,14 @@ void Streamline::LoadInterposer()
 
 	if (SL_FAILED(res, slInit(pref, sl::kSDKVersion))) {
 		logger::critical("[Streamline] Failed to initialize Streamline: slInit returned {} ({})", magic_enum::enum_name(res), std::to_underlying(res));
+		d3d12Mode = false;
 	} else {
 		initialized = true;
 		featureDLSS = false;
+		featureDLSSG = false;
+		dlssgStatus = {};
+		dlssgOptionsValid = false;
+		dlssgTagsSet = false;
 		featureReflex = false;
 		featurePCL = false;
 		reflexSupportedOnCurrentAdapter = false;
@@ -203,6 +225,10 @@ void Streamline::CheckFeatures(IDXGIAdapter* a_adapter)
 		outAvailable = slIsFeatureSupported(feature, adapterInfo) == sl::Result::eOk;
 	};
 
+	if (d3d12Mode)
+		checkFeatureAvailability(sl::kFeatureDLSS_G, "DLSS Frame Generation", featureDLSSG);
+	else
+		featureDLSSG = false;
 	checkFeatureAvailability(sl::kFeatureDLSS, "DLSS", featureDLSS);
 	if (reflexSupportedOnCurrentAdapter) {
 		checkFeatureAvailability(sl::kFeatureReflex, "Reflex", featureReflex);
@@ -221,7 +247,9 @@ void Streamline::CheckFeatures(IDXGIAdapter* a_adapter)
 			logger::info("[Streamline] Newer RTX GPU detected, DLSS 4.5 will be used instead of DLSS 4.0");
 	}
 
-	logger::info("[Streamline] DLSS {} available", featureDLSS ? "is" : "is not");
+	if (d3d12Mode)
+		logger::info("[Streamline] DLSS Frame Generation {} available", featureDLSSG ? "is" : "is not");
+	logger::info("[Streamline] DLSS {} available{}", featureDLSS ? "is" : "is not", d3d12Mode ? " on D3D12" : "");
 	if (reflexSupportedOnCurrentAdapter) {
 		logger::info("[Streamline] Reflex {} available", featureReflex ? "is" : "is not");
 		logger::info("[Streamline] PCL {} available", featurePCL ? "is" : "is not");
@@ -240,6 +268,19 @@ void Streamline::PostDevice()
 		slGetFeatureFunction(sl::kFeatureDLSS, "slDLSSGetOptimalSettings", (void*&)slDLSSGetOptimalSettings);
 		slGetFeatureFunction(sl::kFeatureDLSS, "slDLSSGetState", (void*&)slDLSSGetState);
 		slGetFeatureFunction(sl::kFeatureDLSS, "slDLSSSetOptions", (void*&)slDLSSSetOptions);
+	}
+
+	slDLSSGGetState = nullptr;
+	slDLSSGSetOptions = nullptr;
+	if (featureDLSSG) {
+		// The MFG Unlocker and similar tools wrap these entry points; always resolve them through
+		// slGetFeatureFunction after slSetD3DDevice so such wrappers stay in the call path.
+		slGetFeatureFunction(sl::kFeatureDLSS_G, "slDLSSGGetState", (void*&)slDLSSGGetState);
+		slGetFeatureFunction(sl::kFeatureDLSS_G, "slDLSSGSetOptions", (void*&)slDLSSGSetOptions);
+		if (!slDLSSGSetOptions) {
+			logger::warn("[Streamline] slDLSSGSetOptions is unavailable; DLSS Frame Generation disabled");
+			featureDLSSG = false;
+		}
 	}
 
 	slReflexGetState = nullptr;
@@ -331,6 +372,10 @@ bool Streamline::CheckFrameConstants(sl::ViewportHandle p_viewport)
 	if (!EnsureFrameToken())
 		return false;
 
+	// DLSS Super Resolution and DLSS-G both read this frame's constants; they are sent once.
+	if (constantsFrame == globals::state->frameCount)
+		return true;
+
 	sl::Constants slConstants = {};
 
 	slConstants.cameraAspectRatio = (float)globals::game::graphicsState->screenWidth / (float)globals::game::graphicsState->screenHeight;
@@ -370,6 +415,7 @@ bool Streamline::CheckFrameConstants(sl::ViewportHandle p_viewport)
 		return false;
 	}
 
+	constantsFrame = globals::state->frameCount;
 	return true;
 }
 
@@ -483,27 +529,21 @@ void Streamline::SetDLSSOptions(sl::ViewportHandle p_viewport, uint32_t width)
 }
 
 void Streamline::EvaluateDLSS(sl::ViewportHandle vp,
-	ID3D11Resource* colorIn, ID3D11Resource* colorOut, ID3D11Resource* depth,
-	ID3D11Resource* mvec, ID3D11Resource* reactiveMask, ID3D11Resource* transparencyMask,
-	const sl::Extent& extentIn, const sl::Extent& extentOut, uint32_t outputWidth)
+	sl::Resource& colorIn, sl::Resource& colorOut, sl::Resource& depth,
+	sl::Resource& mvec, sl::Resource& reactiveMask, sl::Resource& transparencyMask,
+	const sl::Extent& extentIn, const sl::Extent& extentOut, uint32_t outputWidth, void* a_commandBuffer)
 {
 	// Minimizing the window shrinks the engine's targets to 8x8, which NGX rejects (eErrorNGXFailed)
 	if (extentIn.width < 16 || extentIn.height < 16 || extentOut.width < 16 || extentOut.height < 16)
 		return;
 
-	auto context = globals::d3d::context;
-
-	sl::Resource colorInRes = { sl::ResourceType::eTex2d, colorIn, 0 };
-	sl::Resource colorOutRes = { sl::ResourceType::eTex2d, colorOut, 0 };
-	sl::Resource depthRes = { sl::ResourceType::eTex2d, depth, 0 };
-	sl::Resource mvecRes = { sl::ResourceType::eTex2d, mvec, 0 };
-	sl::Resource reactiveMaskRes = { sl::ResourceType::eTex2d, reactiveMask, 0 };
-	sl::Resource transparencyMaskRes = { sl::ResourceType::eTex2d, transparencyMask, 0 };
-
 	if (!CheckFrameConstants(vp))
 		return;
 
+	// With DLSS Frame Generation the PCL markers frame the whole render submission (see
+	// Upscaling::Main_UpdateJitter and DX12SwapChain::Present); DLSS must not add its own.
 	const bool emitPCLMarkers =
+		!d3d12Mode &&
 		globals::features::upscaling.settings.reflexUseMarkersToOptimize &&
 		reflexOptionsCache.useMarkersToOptimize &&
 		featurePCL;
@@ -526,15 +566,23 @@ void Streamline::EvaluateDLSS(sl::ViewportHandle vp,
 	SetDLSSOptions(vp, outputWidth);
 
 	sl::ResourceTag tags[] = {
-		{ &colorInRes, sl::kBufferTypeScalingInputColor, sl::ResourceLifecycle::eOnlyValidNow, &extentIn },
-		{ &colorOutRes, sl::kBufferTypeScalingOutputColor, sl::ResourceLifecycle::eOnlyValidNow, &extentOut },
-		{ &depthRes, sl::kBufferTypeDepth, sl::ResourceLifecycle::eValidUntilPresent, &extentIn },
-		{ &mvecRes, sl::kBufferTypeMotionVectors, sl::ResourceLifecycle::eValidUntilPresent, &extentIn },
-		{ &reactiveMaskRes, sl::kBufferTypeBiasCurrentColorHint, sl::ResourceLifecycle::eValidUntilPresent, &extentIn },
-		{ &transparencyMaskRes, sl::kBufferTypeTransparencyHint, sl::ResourceLifecycle::eValidUntilPresent, &extentIn }
+		{ &colorIn, sl::kBufferTypeScalingInputColor, sl::ResourceLifecycle::eOnlyValidNow, &extentIn },
+		{ &colorOut, sl::kBufferTypeScalingOutputColor, sl::ResourceLifecycle::eOnlyValidNow, &extentOut },
+		{ &depth, sl::kBufferTypeDepth, sl::ResourceLifecycle::eValidUntilPresent, &extentIn },
+		{ &mvec, sl::kBufferTypeMotionVectors, sl::ResourceLifecycle::eValidUntilPresent, &extentIn },
+		{ &reactiveMask, sl::kBufferTypeBiasCurrentColorHint, sl::ResourceLifecycle::eValidUntilPresent, &extentIn },
+		{ &transparencyMask, sl::kBufferTypeTransparencyHint, sl::ResourceLifecycle::eValidUntilPresent, &extentIn }
 	};
 
-	slSetTag(vp, tags, _countof(tags), context);
+	// CheckFrameConstants above guarantees a valid frame token for this frame.
+	if (!slSetTagForFrame || !frameToken)
+		return;
+	if (SL_FAILED(tagResult, slSetTagForFrame(*frameToken, vp, tags, _countof(tags), a_commandBuffer))) {
+		static Util::OnceFlag tagErrorLogged;
+		if (tagErrorLogged.First())
+			logger::error("[Streamline] slSetTagForFrame failed: {}", magic_enum::enum_name(tagResult));
+		return;
+	}
 
 	sl::ViewportHandle view(vp);
 	const sl::BaseStructure* inputs[] = { &view };
@@ -544,7 +592,7 @@ void Streamline::EvaluateDLSS(sl::ViewportHandle vp,
 		state->BeginPerfEvent("DLSS Evaluate");
 
 	emitPCLMarker(sl::PCLMarker::eRenderSubmitStart, "DLSS-EvaluateStart", 0);
-	sl::Result evalResult = slEvaluateFeature(sl::kFeatureDLSS, *frameToken, inputs, _countof(inputs), context);
+	sl::Result evalResult = slEvaluateFeature(sl::kFeatureDLSS, *frameToken, inputs, _countof(inputs), a_commandBuffer);
 	emitPCLMarker(sl::PCLMarker::eRenderSubmitEnd, "DLSS-EvaluateEnd", 1);
 
 	if (state->frameAnnotations)
@@ -574,10 +622,137 @@ void Streamline::Upscale(ID3D11Resource* a_upscalingTexture, ID3D11Resource* a_r
 	sl::Extent extentIn{ 0, 0, (uint)renderSize.x, (uint)renderSize.y };
 	sl::Extent extentOut{ 0, 0, (uint)screenSize.x, (uint)screenSize.y };
 
-	EvaluateDLSS(viewport,
-		a_upscalingTexture, colorOut,
-		REX::W32::AsReal(depthTexture.texture), a_motionVectors, a_reactiveMask, a_transparencyCompositionMask,
-		extentIn, extentOut, (uint)screenSize.x);
+	if (d3d12Mode) {
+		UpscaleD3D12(a_upscalingTexture, colorOut, a_reactiveMask, a_transparencyCompositionMask, a_motionVectors, extentIn, extentOut, (uint)screenSize.x);
+		return;
+	}
+
+	sl::Resource colorInRes = { sl::ResourceType::eTex2d, a_upscalingTexture, 0 };
+	sl::Resource colorOutRes = { sl::ResourceType::eTex2d, colorOut, 0 };
+	sl::Resource depthRes = { sl::ResourceType::eTex2d, REX::W32::AsReal(depthTexture.texture), 0 };
+	sl::Resource mvecRes = { sl::ResourceType::eTex2d, a_motionVectors, 0 };
+	sl::Resource reactiveMaskRes = { sl::ResourceType::eTex2d, a_reactiveMask, 0 };
+	sl::Resource transparencyMaskRes = { sl::ResourceType::eTex2d, a_transparencyCompositionMask, 0 };
+
+	EvaluateDLSS(viewport, colorInRes, colorOutRes, depthRes, mvecRes, reactiveMaskRes, transparencyMaskRes,
+		extentIn, extentOut, (uint)screenSize.x, globals::d3d::context);
+}
+
+bool Streamline::EnsureD3D12UpscaleResources()
+{
+	auto& upscaling = globals::features::upscaling;
+	auto& swapChain = upscaling.dx12SwapChain;
+	if (!UsesD3D12Upscale() || !swapChain.CanRunD3D12Upscale())
+		return false;
+
+	auto renderer = globals::game::renderer;
+	auto* main = static_cast<ID3D11Texture2D*>(REX::W32::AsReal(renderer->GetRuntimeData().renderTargets[RE::RENDER_TARGETS::kMAIN].texture));
+	if (!main || !upscaling.motionVectorCopyTexture || !upscaling.reactiveMaskTexture || !upscaling.transparencyCompositionMaskTexture)
+		return false;
+
+	auto makeSharedTexDesc = [](ID3D11Texture2D* a_source, UINT a_bindFlags, DXGI_FORMAT a_format = DXGI_FORMAT_UNKNOWN) {
+		D3D11_TEXTURE2D_DESC desc{};
+		a_source->GetDesc(&desc);
+		desc.MipLevels = 1;
+		desc.ArraySize = 1;
+		desc.SampleDesc.Count = 1;
+		desc.SampleDesc.Quality = 0;
+		desc.Usage = D3D11_USAGE_DEFAULT;
+		desc.CPUAccessFlags = 0;
+		desc.MiscFlags = 0;
+		desc.BindFlags = a_bindFlags;
+		if (a_format != DXGI_FORMAT_UNKNOWN)
+			desc.Format = a_format;
+		return desc;
+	};
+
+	const auto colorDesc = makeSharedTexDesc(main, D3D11_BIND_SHADER_RESOURCE);
+	if (dlssColorShared12) {
+		D3D11_TEXTURE2D_DESC currentDesc{};
+		static_cast<ID3D11Texture2D*>(dlssColorShared12->resource11)->GetDesc(&currentDesc);
+		if (currentDesc.Width == colorDesc.Width && currentDesc.Height == colorDesc.Height && currentDesc.Format == colorDesc.Format)
+			return true;
+		DestroyD3D12UpscaleResources();
+	}
+
+	try {
+		auto* d3d11Device = swapChain.d3d11Device.get();
+		auto* d3d12Device = swapChain.d3d12Device.get();
+		dlssColorShared12 = new WrappedResource(colorDesc, d3d11Device, d3d12Device);
+		dlssOutputShared12 = new WrappedResource(makeSharedTexDesc(main, D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS), d3d11Device, d3d12Device);
+		dlssDepthShared12 = new WrappedResource(makeSharedTexDesc(main, D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS, DXGI_FORMAT_R32_FLOAT), d3d11Device, d3d12Device);
+		dlssMotionVectorsShared12 = new WrappedResource(makeSharedTexDesc(upscaling.motionVectorCopyTexture->resource.get(), D3D11_BIND_SHADER_RESOURCE), d3d11Device, d3d12Device);
+		dlssReactiveShared12 = new WrappedResource(makeSharedTexDesc(upscaling.reactiveMaskTexture->resource.get(), D3D11_BIND_SHADER_RESOURCE), d3d11Device, d3d12Device);
+		dlssTransparencyShared12 = new WrappedResource(makeSharedTexDesc(upscaling.transparencyCompositionMaskTexture->resource.get(), D3D11_BIND_SHADER_RESOURCE), d3d11Device, d3d12Device);
+	} catch (const std::exception& e) {
+		logger::error("[Streamline] Could not create D3D12 textures for DLSS: {}", e.what());
+		DestroyD3D12UpscaleResources();
+		return false;
+	}
+
+	logger::info("[Streamline] DLSS Super Resolution runs on D3D12 ({}x{})", colorDesc.Width, colorDesc.Height);
+	return true;
+}
+
+void Streamline::DestroyD3D12UpscaleResources()
+{
+	if (!dlssColorShared12 && !dlssOutputShared12 && !dlssDepthShared12 && !dlssMotionVectorsShared12 && !dlssReactiveShared12 && !dlssTransparencyShared12)
+		return;
+
+	globals::features::upscaling.dx12SwapChain.WaitForD3D12UpscaleIdle();
+
+	for (auto** resource : { &dlssColorShared12, &dlssOutputShared12, &dlssDepthShared12, &dlssMotionVectorsShared12, &dlssReactiveShared12, &dlssTransparencyShared12 }) {
+		delete *resource;
+		*resource = nullptr;
+	}
+}
+
+ID3D11UnorderedAccessView* Streamline::GetD3D12DepthUAV()
+{
+	if (!EnsureD3D12UpscaleResources())
+		return nullptr;
+	return dlssDepthShared12->uav;
+}
+
+void Streamline::UpscaleD3D12(ID3D11Resource* a_upscalingTexture, ID3D11Resource* a_colorOut, ID3D11Resource* a_reactiveMask,
+	ID3D11Resource* a_transparencyCompositionMask, ID3D11Resource* a_motionVectors,
+	const sl::Extent& a_extentIn, const sl::Extent& a_extentOut, uint32_t a_outputWidth)
+{
+	// EncodeTexturesCS already wrote this frame's depth into dlssDepthShared12 through GetD3D12DepthUAV.
+	if (!EnsureD3D12UpscaleResources())
+		return;
+
+	auto context = globals::d3d::context;
+	auto state = globals::state;
+	if (state->frameAnnotations)
+		state->BeginPerfEvent("DLSS DX12 Dispatch");
+
+	context->CopyResource(dlssColorShared12->resource11, a_upscalingTexture);
+	context->CopyResource(dlssMotionVectorsShared12->resource11, a_motionVectors);
+	context->CopyResource(dlssReactiveShared12->resource11, a_reactiveMask);
+	context->CopyResource(dlssTransparencyShared12->resource11, a_transparencyCompositionMask);
+
+	auto& swapChain = globals::features::upscaling.dx12SwapChain;
+	auto* commandList = swapChain.BeginD3D12Upscale();
+
+	// Shared textures rest in COMMON between the APIs; Streamline transitions them as needed.
+	constexpr uint32_t kCommon = D3D12_RESOURCE_STATE_COMMON;
+	sl::Resource colorInRes = { sl::ResourceType::eTex2d, dlssColorShared12->resource.get(), kCommon };
+	sl::Resource colorOutRes = { sl::ResourceType::eTex2d, dlssOutputShared12->resource.get(), kCommon };
+	sl::Resource depthRes = { sl::ResourceType::eTex2d, dlssDepthShared12->resource.get(), kCommon };
+	sl::Resource mvecRes = { sl::ResourceType::eTex2d, dlssMotionVectorsShared12->resource.get(), kCommon };
+	sl::Resource reactiveMaskRes = { sl::ResourceType::eTex2d, dlssReactiveShared12->resource.get(), kCommon };
+	sl::Resource transparencyMaskRes = { sl::ResourceType::eTex2d, dlssTransparencyShared12->resource.get(), kCommon };
+
+	EvaluateDLSS(viewport, colorInRes, colorOutRes, depthRes, mvecRes, reactiveMaskRes, transparencyMaskRes,
+		a_extentIn, a_extentOut, a_outputWidth, commandList);
+
+	swapChain.EndD3D12Upscale();
+
+	context->CopyResource(a_colorOut, dlssOutputShared12->resource11);
+
+	if (state->frameAnnotations)
+		state->EndPerfEvent();
 }
 
 void Streamline::UpdateReflex()
@@ -605,7 +780,11 @@ void Streamline::UpdateReflex()
 	};
 
 	const auto& upscaling = globals::features::upscaling;
-	const bool reflexBlockedByFrameGeneration = upscaling.IsFrameGenerationDx12PathActive();
+	// Reflex needs Streamline to see the presents. On the FSR proxy it does not (the D3D11 device no
+	// longer presents, and the FidelityFX swap chain bypasses Streamline on D3D12), so Reflex stays off
+	// there; DLSS-G presents through Streamline and needs Reflex for its frame pacing.
+	const bool dlssgPresenting = d3d12Mode && upscaling.dlssgSwapChainActive;
+	const bool reflexBlockedByFrameGeneration = upscaling.IsFrameGenerationDx12PathActive() && !dlssgPresenting;
 	if (reflexBlockedByFrameGeneration) {
 		sl::ReflexOptions disabledOptions{};
 		disabledOptions.mode = sl::ReflexMode::eOff;
@@ -618,7 +797,9 @@ void Streamline::UpdateReflex()
 	auto& settings = globals::features::upscaling.settings;
 
 	sl::ReflexOptions options{};
-	if (!settings.reflexLowLatencyMode) {
+	if (dlssgPresenting) {
+		options.mode = settings.reflexLowLatencyBoost ? sl::ReflexMode::eLowLatencyWithBoost : sl::ReflexMode::eLowLatency;
+	} else if (!settings.reflexLowLatencyMode) {
 		options.mode = sl::ReflexMode::eOff;
 	} else {
 		options.mode = settings.reflexLowLatencyBoost ? sl::ReflexMode::eLowLatencyWithBoost : sl::ReflexMode::eLowLatency;
@@ -655,18 +836,219 @@ void Streamline::UpdateReflex()
 	if (SL_FAILED(result, slReflexSleep(*frameToken))) {
 		logger::warn("[Streamline] Reflex sleep call failed: {}", magic_enum::enum_name(result));
 	}
+
+	if (dlssgPresenting)
+		SetPCLMarker(sl::PCLMarker::eSimulationStart);
 }
 
 /**
  * @brief Releases DLSS resources and disables DLSS for the current viewport.
  *
- * Sets the DLSS mode to off and frees all DLSS-related resources associated with the viewport.
+ * Sets the DLSS mode to off and frees all DLSS-related resources associated with the viewport,
+ * including the D3D12 interop textures once their pending upscale work has finished.
  */
 void Streamline::DestroyDLSSResources()
 {
-	sl::DLSSOptions dlssOptions{};
-	dlssOptions.mode = sl::DLSSMode::eOff;
+	if (slDLSSSetOptions && slFreeResources) {
+		if (d3d12Mode)
+			globals::features::upscaling.dx12SwapChain.WaitForD3D12UpscaleIdle();
 
-	slDLSSSetOptions(viewport, dlssOptions);
-	slFreeResources(sl::kFeatureDLSS, viewport);
+		sl::DLSSOptions dlssOptions{};
+		dlssOptions.mode = sl::DLSSMode::eOff;
+
+		slDLSSSetOptions(viewport, dlssOptions);
+		slFreeResources(sl::kFeatureDLSS, viewport);
+	}
+
+	DestroyD3D12UpscaleResources();
+}
+
+void Streamline::ShutdownAfterFailedDLSSG()
+{
+	if (initialized && slShutdown) {
+		if (SL_FAILED(result, slShutdown()))
+			logger::warn("[Streamline] slShutdown failed: {}", magic_enum::enum_name(result));
+	}
+	initialized = false;
+	d3d12Mode = false;
+	featureDLSS = false;
+	featureDLSSG = false;
+	featureReflex = false;
+	featurePCL = false;
+	slDLSSGGetState = nullptr;
+	slDLSSGSetOptions = nullptr;
+	slReflexGetState = nullptr;
+	slReflexSleep = nullptr;
+	slReflexSetOptions = nullptr;
+	slPCLSetMarker = nullptr;
+	frameToken = nullptr;
+	dlssgStatus = {};
+	logger::info("[Streamline] Shut down; AMD FSR Frame Generation is used instead of DLSS Frame Generation");
+}
+
+bool Streamline::UpgradeInterface(void** a_interface)
+{
+	if (!initialized || !slUpgradeInterface || !a_interface || !*a_interface)
+		return false;
+
+	void* native = *a_interface;
+	if (SL_FAILED(result, slUpgradeInterface(a_interface))) {
+		logger::error("[Streamline] slUpgradeInterface failed: {}", magic_enum::enum_name(result));
+		*a_interface = native;
+		return false;
+	}
+	return *a_interface != nullptr;
+}
+
+void Streamline::SetPCLMarker(sl::PCLMarker a_marker)
+{
+	if (!initialized || !featurePCL || !slPCLSetMarker || !EnsureFrameToken())
+		return;
+
+	if (SL_FAILED(result, slPCLSetMarker(a_marker, *frameToken))) {
+		static Util::OnceFlag markerErrorLogged;
+		if (markerErrorLogged.First())
+			logger::warn("[Streamline] slPCLSetMarker({}) failed: {}", magic_enum::enum_name(a_marker), magic_enum::enum_name(result));
+	}
+}
+
+void Streamline::DisableDLSSG()
+{
+	if (!initialized || !featureDLSSG || !slDLSSGSetOptions)
+		return;
+
+	sl::DLSSGOptions options{};
+	options.mode = sl::DLSSGMode::eOff;
+	options.flags = sl::DLSSGFlags::eRetainResourcesWhenOff;
+	if (SL_FAILED(result, slDLSSGSetOptions(viewport, options)))
+		logger::warn("[Streamline] Failed to switch DLSS Frame Generation off: {}", magic_enum::enum_name(result));
+	dlssgOptionsApplied = options;
+	dlssgOptionsValid = true;
+	dlssgStatus.active = false;
+	dlssgStatus.framesToGenerate = 0;
+
+	if (dlssgTagsSet && slSetTagForFrame && EnsureFrameToken()) {
+		sl::ResourceTag nullTags[] = {
+			{ nullptr, sl::kBufferTypeDepth, sl::ResourceLifecycle::eValidUntilPresent },
+			{ nullptr, sl::kBufferTypeMotionVectors, sl::ResourceLifecycle::eValidUntilPresent },
+			{ nullptr, sl::kBufferTypeHUDLessColor, sl::ResourceLifecycle::eValidUntilPresent },
+			{ nullptr, sl::kBufferTypeUIColorAndAlpha, sl::ResourceLifecycle::eValidUntilPresent }
+		};
+		slSetTagForFrame(*frameToken, viewport, nullTags, static_cast<uint32_t>(std::size(nullTags)), nullptr);
+	}
+	dlssgTagsSet = false;
+}
+
+void Streamline::PrepareDLSSGPresent(ID3D12GraphicsCommandList* a_commandList, bool a_useFrameGeneration, const DLSSGInputs& a_inputs)
+{
+	if (!initialized || !d3d12Mode || !featureDLSSG || !slDLSSGSetOptions || !a_commandList)
+		return;
+
+	// Minimizing shrinks the engine's targets to a few pixels, below what DLSS-G accepts
+	// (eFailResolutionTooLow); those frames are presented without generation.
+	const auto tooSmall = [](const sl::Extent& a_extent) { return a_extent.width < 64 || a_extent.height < 64; };
+	if (tooSmall(a_inputs.renderExtent) || tooSmall(a_inputs.displayExtent))
+		a_useFrameGeneration = false;
+
+	// DLSS-G reads common constants for every presented frame, including frames it does not extend.
+	if (!CheckFrameConstants(viewport))
+		return;
+
+	auto& upscaling = globals::features::upscaling;
+	const auto& settings = upscaling.settings;
+
+	// The reported maximum is re-read every frame: tools such as the MFG Unlocker can raise it only
+	// after frame generation has started once.
+	if (slDLSSGGetState) {
+		sl::DLSSGState state{};
+		if (SL_SUCCEEDED(stateResult, slDLSSGGetState(viewport, state, nullptr))) {
+			dlssgStatus.framesToGenerateMax = state.numFramesToGenerateMax;
+			dlssgStatus.framesPresented = state.numFramesActuallyPresented;
+			dlssgStatus.dynamicSupported = state.bIsDynamicMFGSupported == sl::Boolean::eTrue;
+			dlssgStatus.status = static_cast<uint32_t>(state.status);
+			if (state.status != sl::DLSSGStatus::eOk) {
+				static Util::OnceFlag statusLogged;
+				if (statusLogged.First())
+					logger::warn("[Streamline] DLSS Frame Generation status: 0x{:x}", static_cast<uint32_t>(state.status));
+			}
+		}
+	}
+
+	// Streamline releases before 2.11 do not report a maximum; they always allow one generated frame.
+	const uint32_t framesToGenerateMax = std::max(1u, dlssgStatus.framesToGenerateMax);
+	const uint32_t requestedFrames = std::clamp(settings.dlssgMultiplier, Upscaling::kDLSSGMinMultiplier, Upscaling::kDLSSGMaxMultiplier) - 1;
+	const bool useDynamic = settings.dlssgDynamic && dlssgStatus.dynamicSupported && runtime.ExtendedMfgAvailable();
+
+	sl::DLSSGOptions options{};
+	options.flags = sl::DLSSGFlags::eRetainResourcesWhenOff;
+	if (a_useFrameGeneration) {
+		options.mode = useDynamic ? sl::DLSSGMode::eDynamic : sl::DLSSGMode::eOn;
+		options.numFramesToGenerate = std::min(requestedFrames, framesToGenerateMax);
+		if (useDynamic) {
+			const float targetFps = settings.dlssgTargetFps > 0.0f ? settings.dlssgTargetFps : static_cast<float>(upscaling.refreshRate);
+			options.dynamicTargetFrameRate = targetFps;
+		}
+		// With the HUD-less scene and the UI tagged separately, DLSS-G interpolates only the scene and
+		// lays the current UI over each generated frame, so the HUD does not smear with camera motion.
+		if (a_inputs.ui)
+			options.enableUserInterfaceRecomposition = sl::Boolean::eTrue;
+	} else {
+		options.mode = sl::DLSSGMode::eOff;
+	}
+
+	const bool optionsChanged = !dlssgOptionsValid ||
+	                            dlssgOptionsApplied.mode != options.mode ||
+	                            dlssgOptionsApplied.numFramesToGenerate != options.numFramesToGenerate ||
+	                            dlssgOptionsApplied.dynamicTargetFrameRate != options.dynamicTargetFrameRate ||
+	                            dlssgOptionsApplied.enableUserInterfaceRecomposition != options.enableUserInterfaceRecomposition;
+	if (optionsChanged) {
+		if (SL_FAILED(optionsResult, slDLSSGSetOptions(viewport, options))) {
+			static Util::OnceFlag optionsErrorLogged;
+			if (optionsErrorLogged.First())
+				logger::error("[Streamline] slDLSSGSetOptions failed: {}", magic_enum::enum_name(optionsResult));
+			return;
+		}
+		dlssgOptionsApplied = options;
+		dlssgOptionsValid = true;
+		logger::info("[Streamline] DLSS Frame Generation {} ({} generated frame(s), max {}, UI recomposition {})",
+			magic_enum::enum_name(options.mode), options.numFramesToGenerate, framesToGenerateMax,
+			options.enableUserInterfaceRecomposition == sl::Boolean::eTrue ? "on" : "off");
+	}
+
+	dlssgStatus.active = a_useFrameGeneration;
+	dlssgStatus.framesToGenerate = a_useFrameGeneration ? options.numFramesToGenerate : 0;
+
+	if (!a_useFrameGeneration) {
+		// Tags must not point at inputs that are stale while frame generation is off (menus, loading).
+		if (dlssgTagsSet)
+			DisableDLSSG();
+		return;
+	}
+
+	if (!slSetTagForFrame || !a_inputs.depth || !a_inputs.motionVectors || !a_inputs.hudless)
+		return;
+
+	// The shared textures live in COMMON and are overwritten by the D3D11 renderer once this frame's
+	// fence completes; eOnlyValidNow makes Streamline copy them on this command list.
+	constexpr uint32_t kCommonState = D3D12_RESOURCE_STATE_COMMON;
+	sl::Resource depthRes{ sl::ResourceType::eTex2d, a_inputs.depth, kCommonState };
+	sl::Resource mvecRes{ sl::ResourceType::eTex2d, a_inputs.motionVectors, kCommonState };
+	sl::Resource hudlessRes{ sl::ResourceType::eTex2d, a_inputs.hudless, kCommonState };
+	sl::Resource uiRes{ sl::ResourceType::eTex2d, a_inputs.ui, kCommonState };
+
+	sl::ResourceTag tags[] = {
+		{ &depthRes, sl::kBufferTypeDepth, sl::ResourceLifecycle::eOnlyValidNow, &a_inputs.renderExtent },
+		{ &mvecRes, sl::kBufferTypeMotionVectors, sl::ResourceLifecycle::eOnlyValidNow, &a_inputs.renderExtent },
+		{ &hudlessRes, sl::kBufferTypeHUDLessColor, sl::ResourceLifecycle::eOnlyValidNow, &a_inputs.displayExtent },
+		{ &uiRes, sl::kBufferTypeUIColorAndAlpha, sl::ResourceLifecycle::eOnlyValidNow, &a_inputs.displayExtent }
+	};
+	const uint32_t tagCount = a_inputs.ui ? static_cast<uint32_t>(std::size(tags)) : static_cast<uint32_t>(std::size(tags)) - 1;
+
+	if (SL_FAILED(tagResult, slSetTagForFrame(*frameToken, viewport, tags, tagCount, a_commandList))) {
+		static Util::OnceFlag tagErrorLogged;
+		if (tagErrorLogged.First())
+			logger::error("[Streamline] DLSS-G slSetTagForFrame failed: {}", magic_enum::enum_name(tagResult));
+		return;
+	}
+	dlssgTagsSet = true;
 }

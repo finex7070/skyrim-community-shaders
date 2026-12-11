@@ -14,18 +14,28 @@
 #include <sl.h>
 #include <sl_consts.h>
 #include <sl_dlss.h>
+#include <sl_dlss_g.h>
 #include <sl_matrix_helpers.h>
+#include <sl_pcl.h>
 #include <sl_reflex.h>
 #include <sl_version.h>
 #pragma warning(pop)
+
+#include "StreamlineRuntime.h"
+
+class WrappedResource;
 
 /** @brief Manages NVIDIA Streamline integration for DLSS upscaling and Reflex latency reduction. */
 class Streamline
 {
 public:
-	static constexpr const wchar_t* PluginDir = L"Data\\Shaders\\Upscaling\\Streamline";
-
 	Streamline() = default;
+
+	/** @brief Inventory of the user-provided NVIDIA runtime files; decides which folder Streamline loads from. */
+	StreamlineRuntime runtime;
+
+	/** @brief Folder sl.interposer.dll and the Streamline plugins are loaded from. */
+	const wchar_t* PluginDir() const { return runtime.ActiveDir().empty() ? StreamlineRuntime::DefaultPluginDir : runtime.ActiveDir().c_str(); }
 
 	/** @brief Returns the short identifier used for logging. */
 	inline std::string GetShortName() { return "Streamline"; }
@@ -34,7 +44,11 @@ public:
 	bool initialized = false;
 	bool triedInitialization = false;
 
+	/** Streamline runs on the D3D12 proxy device with DLSS Frame Generation instead of on the D3D11 device. */
+	bool d3d12Mode = false;
+
 	bool featureDLSS = false;
+	bool featureDLSSG = false;
 	bool featureReflex = false;
 	bool featurePCL = false;
 	bool reflexSupportedOnCurrentAdapter = false;
@@ -52,7 +66,7 @@ public:
 	PFun_slEvaluateFeature* slEvaluateFeature{};
 	PFun_slAllocateResources* slAllocateResources{};
 	PFun_slFreeResources* slFreeResources{};
-	PFun_slSetTag* slSetTag{};
+	PFun_slSetTagForFrame* slSetTagForFrame{};
 	PFun_slGetFeatureRequirements* slGetFeatureRequirements{};
 	PFun_slGetFeatureVersion* slGetFeatureVersion{};
 	PFun_slUpgradeInterface* slUpgradeInterface{};
@@ -66,6 +80,33 @@ public:
 	PFun_slDLSSGetOptimalSettings* slDLSSGetOptimalSettings{};
 	PFun_slDLSSGetState* slDLSSGetState{};
 	PFun_slDLSSSetOptions* slDLSSSetOptions{};
+
+	// DLSS Frame Generation specific functions
+	PFun_slDLSSGGetState* slDLSSGGetState{};
+	PFun_slDLSSGSetOptions* slDLSSGSetOptions{};
+
+	/** @brief What Streamline reported for DLSS Frame Generation on the last presented frame. */
+	struct DLSSGStatus
+	{
+		uint32_t framesToGenerateMax = 0;  ///< 1 = 2x; raised by RTX 50 or a frame-generation unlocker
+		uint32_t framesToGenerate = 0;     ///< Generated frames requested for the last frame (0 = off)
+		uint32_t framesPresented = 0;      ///< Frames actually presented for the last rendered frame
+		bool dynamicSupported = false;     ///< Dynamic Multi Frame Generation is available
+		bool active = false;               ///< DLSS Frame Generation was on for the last frame
+		uint32_t status = 0;               ///< sl::DLSSGStatus bits
+	};
+	DLSSGStatus dlssgStatus{};
+
+	/** @brief D3D12 inputs DLSS Frame Generation reads; all are shared with the D3D11 renderer. */
+	struct DLSSGInputs
+	{
+		ID3D12Resource* depth = nullptr;
+		ID3D12Resource* motionVectors = nullptr;
+		ID3D12Resource* hudless = nullptr;
+		ID3D12Resource* ui = nullptr;
+		sl::Extent renderExtent{};   ///< Area of depth and motion vectors holding this frame's render resolution
+		sl::Extent displayExtent{};  ///< Back buffer area
+	};
 
 	// Reflex specific functions
 	PFun_slReflexGetState* slReflexGetState{};
@@ -86,6 +127,9 @@ public:
 		bool useMarkersToOptimize = false;
 	};
 	ReflexOptionsCache reflexOptionsCache{};
+	sl::DLSSGOptions dlssgOptionsApplied{};
+	bool dlssgOptionsValid = false;
+	bool dlssgTagsSet = false;
 	uint32_t lastReflexSleepFrame = UINT32_MAX;
 
 	/**
@@ -100,17 +144,67 @@ public:
 	 * @param extentIn Input resolution extent.
 	 * @param extentOut Output resolution extent.
 	 * @param outputWidth Target output width for DLSS options.
+	 * @param a_commandBuffer D3D11 immediate context or open D3D12 command list, matching Streamline's render API.
 	 */
 	void EvaluateDLSS(sl::ViewportHandle vp,
-		ID3D11Resource* colorIn, ID3D11Resource* colorOut, ID3D11Resource* depth,
-		ID3D11Resource* mvec, ID3D11Resource* reactiveMask, ID3D11Resource* transparencyMask,
-		const sl::Extent& extentIn, const sl::Extent& extentOut, uint32_t outputWidth);
+		sl::Resource& colorIn, sl::Resource& colorOut, sl::Resource& depth,
+		sl::Resource& mvec, sl::Resource& reactiveMask, sl::Resource& transparencyMask,
+		const sl::Extent& extentIn, const sl::Extent& extentOut, uint32_t outputWidth, void* a_commandBuffer);
+
+	// Shared D3D11<->D3D12 textures for DLSS Super Resolution while Streamline runs on the D3D12 device
+	WrappedResource* dlssColorShared12 = nullptr;
+	WrappedResource* dlssOutputShared12 = nullptr;
+	WrappedResource* dlssDepthShared12 = nullptr;
+	WrappedResource* dlssMotionVectorsShared12 = nullptr;
+	WrappedResource* dlssReactiveShared12 = nullptr;
+	WrappedResource* dlssTransparencyShared12 = nullptr;
+
+	/** @brief Creates the D3D12 interop textures for DLSS Super Resolution, or recreates them after a size or format change. */
+	bool EnsureD3D12UpscaleResources();
+
+	/** @brief Waits for pending D3D12 upscale work and releases the DLSS interop textures. */
+	void DestroyD3D12UpscaleResources();
+
+	/** @brief Copies the DLSS inputs to D3D12, evaluates DLSS there and copies the result back to a_colorOut. */
+	void UpscaleD3D12(ID3D11Resource* a_upscalingTexture, ID3D11Resource* a_colorOut, ID3D11Resource* a_reactiveMask,
+		ID3D11Resource* a_transparencyCompositionMask, ID3D11Resource* a_motionVectors,
+		const sl::Extent& a_extentIn, const sl::Extent& a_extentOut, uint32_t a_outputWidth);
+
+	// Frame whose constants were already sent; DLSS and DLSS-G share one set per frame
+	uint32_t constantsFrame = UINT32_MAX;
 
 	// Cached DLL version info for Streamline plugin directory
 	static std::vector<std::pair<std::string, std::string>> dllVersions;
 
-	/** @brief Loads the Streamline interposer DLL and initializes the SDK with feature preferences. */
-	void LoadInterposer();
+	/**
+	 * @brief Loads the Streamline interposer DLL and initializes the SDK with feature preferences.
+	 * @param a_requestDLSSG Initialize for D3D12 with DLSS Frame Generation when the runtime files allow it.
+	 */
+	void LoadInterposer(bool a_requestDLSSG);
+
+	/** @brief Shuts Streamline down after DLSS Frame Generation turned out to be unusable on the D3D12 device. */
+	void ShutdownAfterFailedDLSSG();
+
+	/**
+	 * @brief Upgrades a native D3D12 device or DXGI factory to its Streamline proxy.
+	 * @param a_interface In: an owned native interface. Out: the proxy, which owns the native interface.
+	 * @return False when Streamline refused the upgrade; the native interface is left untouched then.
+	 */
+	bool UpgradeInterface(void** a_interface);
+
+	/**
+	 * @brief Tags DLSS Frame Generation inputs, sets frame constants and options for the frame about to present.
+	 * @param a_commandList Open command list executed before the swap chain Present.
+	 * @param a_useFrameGeneration Generate frames for this frame; false switches DLSS-G off (menus, loading).
+	 * @param a_inputs Shared D3D12 resources and extents for this frame.
+	 */
+	void PrepareDLSSGPresent(ID3D12GraphicsCommandList* a_commandList, bool a_useFrameGeneration, const DLSSGInputs& a_inputs);
+
+	/** @brief Switches DLSS Frame Generation off and clears its input tags, e.g. before a swap chain resize. */
+	void DisableDLSSG();
+
+	/** @brief Sends a PCL latency marker for the current frame when PCL is available. */
+	void SetPCLMarker(sl::PCLMarker a_marker);
 
 	/**
 	 * @brief Queries available Streamline features (DLSS, Reflex, PCL) on the given adapter.
@@ -152,6 +246,16 @@ public:
 	 * @param a_motionVectors Per-pixel motion vectors for temporal reprojection.
 	 */
 	void Upscale(ID3D11Resource* a_upscalingTexture, ID3D11Resource* a_reactiveMask, ID3D11Resource* a_transparencyCompositionMask, ID3D11Resource* a_motionVectors);
+
+	/** @brief Returns whether DLSS Super Resolution runs on the D3D12 device, next to DLSS Frame Generation. */
+	bool UsesD3D12Upscale() const { return d3d12Mode && featureDLSS; }
+
+	/**
+	 * @brief Returns the shared R32_FLOAT depth UAV EncodeTexturesCS fills when DLSS runs on D3D12.
+	 * @return Null when DLSS runs on D3D11 or the interop textures could not be created.
+	 */
+	ID3D11UnorderedAccessView* GetD3D12DepthUAV();
+
 	/** @brief Updates Reflex latency reduction state and performs the Reflex sleep call. */
 	void UpdateReflex();
 

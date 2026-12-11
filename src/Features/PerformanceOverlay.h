@@ -252,6 +252,7 @@ struct PerformanceOverlay : OverlayFeature
 		float smoothFrameTimeMs = 0.0f;
 		float postFGSmoothFps = 0.0f;
 		float postFGSmoothFrameTimeMs = 0.0f;
+		float frameGenerationMultiplier = 2.0f;  // Smoothed presented frames per rendered frame
 
 		// Exponentially weighted frames / elapsed time: both sums decay with wall time, so a frame's weight halves
 		// every UpdateInterval * ln 2 seconds and the shown FPS moves every frame without stepping
@@ -294,7 +295,6 @@ struct PerformanceOverlay : OverlayFeature
 		static constexpr float kGraphSpreadMultiplier = 2.0f;        // Standard deviation multiplier for graph range
 		static constexpr float kGraphMinSpread = 2.0f;               // ms - Minimum graph spread
 		static constexpr float kGraphMaxSpread = 20.0f;              // ms - Maximum graph spread
-		static constexpr float kFrameGenerationMultiplier = 2.0f;    // Frame generation doubles frame rate
 		static constexpr float kMaxUpdateInterval = 2.0f;            // seconds - Maximum update interval
 		static constexpr float kDefaultWindowPadding = 10.0f;        // pixels - Default window padding
 		static constexpr float kLabelPadding = 100.0f;               // pixels - Padding for labels
