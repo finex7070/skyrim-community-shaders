@@ -25,6 +25,8 @@
 
 > This is an unofficial fork of [Community Shaders](https://github.com/community-shaders/skyrim-community-shaders). `dev` mirrors the official `dev`; all changes live on [`feature/dlss-g-upscaling`](https://github.com/finex7070/skyrim-community-shaders/tree/feature/dlss-g-upscaling).
 
+**Download:** [Community Shaders - DLSS Frame Generation (MFG) Patch on Nexus Mods](https://www.nexusmods.com/skyrimspecialedition/mods/202841)
+
 Adds NVIDIA DLSS Frame Generation (DLSS-G) to the Upscaling feature, next to AMD FSR Frame Generation:
 
 - DLSS-G 2x, and 3x-6x / Dynamic Multi Frame Generation where the GPU reports support
