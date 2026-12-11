@@ -21,6 +21,21 @@
   <a href="https://deepwiki.com/doodlum/skyrim-community-shaders"><img src="https://img.shields.io/badge/DeepWiki-ask-0A66C2?style=flat-square" alt="Ask DeepWiki"></a>
 </p>
 
+## About this fork: DLSS Frame Generation
+
+> This is an unofficial fork of [Community Shaders](https://github.com/community-shaders/skyrim-community-shaders). `dev` mirrors the official `dev`; all changes live on [`feature/dlss-g-upscaling`](https://github.com/finex7070/skyrim-community-shaders/tree/feature/dlss-g-upscaling).
+
+Adds NVIDIA DLSS Frame Generation (DLSS-G) to the Upscaling feature, next to AMD FSR Frame Generation:
+
+- DLSS-G 2x, and 3x-6x / Dynamic Multi Frame Generation where the GPU reports support
+- DLSS Super Resolution together with DLSS-G (on D3D12)
+- UI recomposition, NVIDIA Reflex, Frame Generation Backend setting (Auto / AMD FSR / NVIDIA DLSS)
+- No GPU-model gating: the multiplier limit comes from Streamline at runtime, so [MFG Unlocker](https://github.com/dashdogy/MFG-Unlocker) works without being required
+
+**No NVIDIA DLLs are shipped.** Users copy the Streamline and DLSS DLLs from the official [Streamline SDK release](https://github.com/NVIDIA-RTX/Streamline/releases) into `Data\Shaders\Upscaling\Streamline-DLSSG\` — see [README.txt](features/Upscaling/Shaders/Upscaling/Streamline-DLSSG/README.txt).
+
+Credits: the Community Shaders team and contributors; [jackheuifh](https://www.nexusmods.com/skyrimspecialedition/users/150295648), whose [FSR 4 patch](https://github.com/5235aa-web/skyrim-community-shaders/tree/feat/fsr4-upscaling) showed the approach of running an upscaler on D3D12 next to the D3D11 renderer. Not compatible with the FSR 4 patch (both replace `CommunityShaders.dll`). License: GPL-3.0, like upstream.
+
 ## Requirements
 
 - Any terminal of your choice (e.g., PowerShell)
