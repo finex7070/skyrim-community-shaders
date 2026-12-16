@@ -528,17 +528,34 @@ void Streamline::SetDLSSOptions(sl::ViewportHandle p_viewport, uint32_t width)
 	}
 }
 
-void Streamline::EvaluateDLSS(sl::ViewportHandle vp,
+void Streamline::ReportDLSSFailure(std::string_view a_reason)
+{
+	if (dlssFailed || ++dlssFailureStreak < kMaxDLSSFailures)
+		return;
+
+	dlssFailed = true;
+	logger::error("[Streamline] DLSS failed for {} frames in a row ({}); using TAA instead", dlssFailureStreak, a_reason);
+}
+
+void Streamline::ResetDLSSFailure()
+{
+	dlssFailed = false;
+	dlssFailureStreak = 0;
+}
+
+bool Streamline::EvaluateDLSS(sl::ViewportHandle vp,
 	sl::Resource& colorIn, sl::Resource& colorOut, sl::Resource& depth,
 	sl::Resource& mvec, sl::Resource& reactiveMask, sl::Resource& transparencyMask,
 	const sl::Extent& extentIn, const sl::Extent& extentOut, uint32_t outputWidth, void* a_commandBuffer)
 {
 	// Minimizing the window shrinks the engine's targets to 8x8, which NGX rejects (eErrorNGXFailed)
 	if (extentIn.width < 16 || extentIn.height < 16 || extentOut.width < 16 || extentOut.height < 16)
-		return;
+		return false;
 
-	if (!CheckFrameConstants(vp))
-		return;
+	if (!CheckFrameConstants(vp)) {
+		ReportDLSSFailure("frame constants");
+		return false;
+	}
 
 	// With DLSS Frame Generation the PCL markers frame the whole render submission (see
 	// Upscaling::Main_UpdateJitter and DX12SwapChain::Present); DLSS must not add its own.
@@ -575,13 +592,16 @@ void Streamline::EvaluateDLSS(sl::ViewportHandle vp,
 	};
 
 	// CheckFrameConstants above guarantees a valid frame token for this frame.
-	if (!slSetTagForFrame || !frameToken)
-		return;
+	if (!slSetTagForFrame || !frameToken) {
+		ReportDLSSFailure("slSetTagForFrame unavailable");
+		return false;
+	}
 	if (SL_FAILED(tagResult, slSetTagForFrame(*frameToken, vp, tags, _countof(tags), a_commandBuffer))) {
 		static Util::OnceFlag tagErrorLogged;
 		if (tagErrorLogged.First())
 			logger::error("[Streamline] slSetTagForFrame failed: {}", magic_enum::enum_name(tagResult));
-		return;
+		ReportDLSSFailure(magic_enum::enum_name(tagResult));
+		return false;
 	}
 
 	sl::ViewportHandle view(vp);
@@ -601,8 +621,13 @@ void Streamline::EvaluateDLSS(sl::ViewportHandle vp,
 	if (evalResult != sl::Result::eOk) {
 		static Util::OnceFlag evalErrorLogged;
 		if (evalErrorLogged.First())
-			logger::error("[Streamline] slEvaluateFeature failed result={}", (int)evalResult);
+			logger::error("[Streamline] slEvaluateFeature failed: {}", magic_enum::enum_name(evalResult));
+		ReportDLSSFailure(magic_enum::enum_name(evalResult));
+		return false;
 	}
+
+	dlssFailureStreak = 0;
+	return true;
 }
 
 void Streamline::Upscale(ID3D11Resource* a_upscalingTexture, ID3D11Resource* a_reactiveMask, ID3D11Resource* a_transparencyCompositionMask, ID3D11Resource* a_motionVectors)
@@ -622,8 +647,15 @@ void Streamline::Upscale(ID3D11Resource* a_upscalingTexture, ID3D11Resource* a_r
 	sl::Extent extentIn{ 0, 0, (uint)renderSize.x, (uint)renderSize.y };
 	sl::Extent extentOut{ 0, 0, (uint)screenSize.x, (uint)screenSize.y };
 
+	// ApplySharpening resolves colorOut into kMAIN every frame, so a frame DLSS did not write must
+	// carry the rendered image instead of stale or empty contents.
+	const auto keepInputOnFailure = [&](bool a_upscaled) {
+		if (!a_upscaled && colorOut != a_upscalingTexture)
+			globals::d3d::context->CopyResource(colorOut, a_upscalingTexture);
+	};
+
 	if (d3d12Mode) {
-		UpscaleD3D12(a_upscalingTexture, colorOut, a_reactiveMask, a_transparencyCompositionMask, a_motionVectors, extentIn, extentOut, (uint)screenSize.x);
+		keepInputOnFailure(UpscaleD3D12(a_upscalingTexture, colorOut, a_reactiveMask, a_transparencyCompositionMask, a_motionVectors, extentIn, extentOut, (uint)screenSize.x));
 		return;
 	}
 
@@ -634,8 +666,8 @@ void Streamline::Upscale(ID3D11Resource* a_upscalingTexture, ID3D11Resource* a_r
 	sl::Resource reactiveMaskRes = { sl::ResourceType::eTex2d, a_reactiveMask, 0 };
 	sl::Resource transparencyMaskRes = { sl::ResourceType::eTex2d, a_transparencyCompositionMask, 0 };
 
-	EvaluateDLSS(viewport, colorInRes, colorOutRes, depthRes, mvecRes, reactiveMaskRes, transparencyMaskRes,
-		extentIn, extentOut, (uint)screenSize.x, globals::d3d::context);
+	keepInputOnFailure(EvaluateDLSS(viewport, colorInRes, colorOutRes, depthRes, mvecRes, reactiveMaskRes, transparencyMaskRes,
+		extentIn, extentOut, (uint)screenSize.x, globals::d3d::context));
 }
 
 bool Streamline::EnsureD3D12UpscaleResources()
@@ -714,13 +746,15 @@ ID3D11UnorderedAccessView* Streamline::GetD3D12DepthUAV()
 	return dlssDepthShared12->uav;
 }
 
-void Streamline::UpscaleD3D12(ID3D11Resource* a_upscalingTexture, ID3D11Resource* a_colorOut, ID3D11Resource* a_reactiveMask,
+bool Streamline::UpscaleD3D12(ID3D11Resource* a_upscalingTexture, ID3D11Resource* a_colorOut, ID3D11Resource* a_reactiveMask,
 	ID3D11Resource* a_transparencyCompositionMask, ID3D11Resource* a_motionVectors,
 	const sl::Extent& a_extentIn, const sl::Extent& a_extentOut, uint32_t a_outputWidth)
 {
 	// EncodeTexturesCS already wrote this frame's depth into dlssDepthShared12 through GetD3D12DepthUAV.
-	if (!EnsureD3D12UpscaleResources())
-		return;
+	if (!EnsureD3D12UpscaleResources()) {
+		ReportDLSSFailure("D3D12 interop textures");
+		return false;
+	}
 
 	auto context = globals::d3d::context;
 	auto state = globals::state;
@@ -744,15 +778,18 @@ void Streamline::UpscaleD3D12(ID3D11Resource* a_upscalingTexture, ID3D11Resource
 	sl::Resource reactiveMaskRes = { sl::ResourceType::eTex2d, dlssReactiveShared12->resource.get(), kCommon };
 	sl::Resource transparencyMaskRes = { sl::ResourceType::eTex2d, dlssTransparencyShared12->resource.get(), kCommon };
 
-	EvaluateDLSS(viewport, colorInRes, colorOutRes, depthRes, mvecRes, reactiveMaskRes, transparencyMaskRes,
+	const bool upscaled = EvaluateDLSS(viewport, colorInRes, colorOutRes, depthRes, mvecRes, reactiveMaskRes, transparencyMaskRes,
 		a_extentIn, a_extentOut, a_outputWidth, commandList);
 
 	swapChain.EndD3D12Upscale();
 
-	context->CopyResource(a_colorOut, dlssOutputShared12->resource11);
+	if (upscaled)
+		context->CopyResource(a_colorOut, dlssOutputShared12->resource11);
 
 	if (state->frameAnnotations)
 		state->EndPerfEvent();
+
+	return upscaled;
 }
 
 void Streamline::UpdateReflex()

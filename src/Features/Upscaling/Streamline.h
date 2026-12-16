@@ -145,11 +145,23 @@ public:
 	 * @param extentOut Output resolution extent.
 	 * @param outputWidth Target output width for DLSS options.
 	 * @param a_commandBuffer D3D11 immediate context or open D3D12 command list, matching Streamline's render API.
+	 * @return True when DLSS wrote colorOut; otherwise colorOut holds no valid image for this frame.
 	 */
-	void EvaluateDLSS(sl::ViewportHandle vp,
+	bool EvaluateDLSS(sl::ViewportHandle vp,
 		sl::Resource& colorIn, sl::Resource& colorOut, sl::Resource& depth,
 		sl::Resource& mvec, sl::Resource& reactiveMask, sl::Resource& transparencyMask,
 		const sl::Extent& extentIn, const sl::Extent& extentOut, uint32_t outputWidth, void* a_commandBuffer);
+
+	/** Consecutive failed DLSS frames after which DLSS is given up for TAA; rides out single-frame hiccups. */
+	static constexpr uint32_t kMaxDLSSFailures = 10;
+	uint32_t dlssFailureStreak = 0;
+	bool dlssFailed = false;  ///< DLSS kept failing at runtime; Upscaling::GetUpscaleMethod uses TAA instead
+
+	/** @brief Counts a frame DLSS could not upscale and sets dlssFailed once the streak reaches kMaxDLSSFailures. */
+	void ReportDLSSFailure(std::string_view a_reason);
+
+	/** @brief Lets DLSS run again after a failure, e.g. when the user picks an upscaling method. */
+	void ResetDLSSFailure();
 
 	// Shared D3D11<->D3D12 textures for DLSS Super Resolution while Streamline runs on the D3D12 device
 	WrappedResource* dlssColorShared12 = nullptr;
@@ -165,8 +177,11 @@ public:
 	/** @brief Waits for pending D3D12 upscale work and releases the DLSS interop textures. */
 	void DestroyD3D12UpscaleResources();
 
-	/** @brief Copies the DLSS inputs to D3D12, evaluates DLSS there and copies the result back to a_colorOut. */
-	void UpscaleD3D12(ID3D11Resource* a_upscalingTexture, ID3D11Resource* a_colorOut, ID3D11Resource* a_reactiveMask,
+	/**
+	 * @brief Copies the DLSS inputs to D3D12, evaluates DLSS there and copies the result back to a_colorOut.
+	 * @return True when a_colorOut holds the upscaled image; it is left untouched otherwise.
+	 */
+	bool UpscaleD3D12(ID3D11Resource* a_upscalingTexture, ID3D11Resource* a_colorOut, ID3D11Resource* a_reactiveMask,
 		ID3D11Resource* a_transparencyCompositionMask, ID3D11Resource* a_motionVectors,
 		const sl::Extent& a_extentIn, const sl::Extent& a_extentOut, uint32_t a_outputWidth);
 

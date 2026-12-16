@@ -4423,6 +4423,7 @@
     "feature.unified_water.regenerate_flowmap": "Regenerate Flowmap",
     "feature.upscaling.amd_dlls_title": "AMD FidelityFX DLLs (click to open folder)",
     "feature.upscaling.description": "Advanced upscaling and frame generation technologies for improved performance",
+    "feature.upscaling.dlss_failed_fallback": "NVIDIA DLSS failed, using TAA instead. See CommunityShaders.log for the reason.\nTo try again, switch to another method and back.",
     "feature.upscaling.dlss_model_preset": "DLSS Model Preset",
     "feature.upscaling.dlss_model_preset_default": "Default",
     "feature.upscaling.dlss_model_preset_j": "Preset J",

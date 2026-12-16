@@ -286,7 +286,8 @@ void Upscaling::DrawSettings()
 	std::vector<const char*> modeLabels;
 	for (uint32_t i = 0; i <= availableModes; ++i)
 		modeLabels.push_back(upscaleModes[i].c_str());
-	ImGui::Combo(T(TKEY("method"), "Method"), (int*)currentUpscaleMode, modeLabels.data(), (int)modeLabels.size());
+	if (ImGui::Combo(T(TKEY("method"), "Method"), (int*)currentUpscaleMode, modeLabels.data(), (int)modeLabels.size()))
+		streamline.ResetDLSSFailure();
 
 	*currentUpscaleMode = std::min(availableModes, *currentUpscaleMode);
 
@@ -295,6 +296,11 @@ void Upscaling::DrawSettings()
 
 	if (*currentUpscaleMode == (uint)UpscaleMethod::kFSR && upscaleMethod == UpscaleMethod::kTAA)
 		Util::Text::Warning("%s", T(TKEY("fsr_renderdoc_fallback"), "AMD FSR is unavailable while RenderDoc is loaded, using TAA."));
+
+	if (*currentUpscaleMode == (uint)UpscaleMethod::kDLSS && streamline.dlssFailed)
+		Util::Text::Warning("%s", T(TKEY("dlss_failed_fallback"),
+									  "NVIDIA DLSS failed, using TAA instead. See CommunityShaders.log for the reason.\n"
+									  "To try again, switch to another method and back."));
 
 	// Display warning for DLSS resolution limits
 	if (upscaleMethod == UpscaleMethod::kDLSS) {
@@ -821,6 +827,9 @@ void Upscaling::PostPostLoad()
 Upscaling::UpscaleMethod Upscaling::GetUpscaleMethod() const
 {
 	const auto method = (UpscaleMethod)(streamline.featureDLSS ? settings.upscaleMethod : settings.upscaleMethodNoDLSS);
+	// DLSS that keeps failing produces no image at all
+	if (method == UpscaleMethod::kDLSS && streamline.dlssFailed)
+		return UpscaleMethod::kTAA;
 	// FSR3 does not work under RenderDoc
 	return method == UpscaleMethod::kFSR && RenderDoc::IsLoaded() ? UpscaleMethod::kTAA : method;
 }
