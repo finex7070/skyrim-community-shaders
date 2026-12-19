@@ -74,6 +74,8 @@ public:
 
 	WrappedResource* swapChainBufferWrapped;
 	WrappedResource* uiBufferWrapped;
+	/** @brief The last real Present showed the loading screen without a world frame; the next world frame may still hold the departing cell. */
+	bool lastPresentWasLoadingScreen = false;
 	/** Scene with UI composited, copied to the back buffer while DLSS Frame Generation is on. */
 	WrappedResource* composedBufferWrapped = nullptr;
 
