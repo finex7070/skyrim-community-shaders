@@ -91,12 +91,22 @@ private:
 	};
 	STATIC_ASSERT_ALIGNAS_16(Parameters);
 	static_assert(sizeof(Grid) == 48 && sizeof(Parameters) == 256);
+	/** @brief Mirrors MediumDispatch in LightScattering.cs.hlsl; integration reads only the level. */
+	struct alignas(16) DispatchParameters
+	{
+		uint32_t level = 0;
+		uint32_t farthestDepthMips = 0;  ///< 0 updates every cell each frame.
+		float2 farthestDepthSize{};
+	};
+	STATIC_ASSERT_ALIGNAS_16(DispatchParameters);
 	TexturePreview preview;
 	Parameters data{};
 	std::unique_ptr<StructuredBuffer> parameters;
 	std::unique_ptr<ConstantBuffer> dispatchCB;
 	std::unique_ptr<ConstantBuffer> engineLocalShadowCB;
 	std::unique_ptr<Texture3D> source, history, integratedLum, integratedTr;
+	uint32_t idleFrames = 0;
+	static constexpr uint32_t kReleaseIdleFrames = 600;  // Frames without the shared volume before it is freed.
 	winrt::com_ptr<ID3D11ComputeShader> injectCS, integrateCS;
 	winrt::com_ptr<ID3D11SamplerState> linearSampler, shadowSampler;
 	winrt::com_ptr<ID3D11ComputeShader> mediumCompositeCS;

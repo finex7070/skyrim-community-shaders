@@ -3,6 +3,7 @@
 #include "CSEditor/SceneManager/SceneManager.h"
 #include "FeatureIssues.h"
 #include "FeatureVersions.h"
+#include "Features/AtmosphericOptics.h"
 #include "Features/CSEditor.h"
 #include "Features/CloudShadows.h"
 #include "Features/DeveloperTools.h"
@@ -27,7 +28,7 @@
 #include "Features/PostProcessing.h"
 #include "Features/ProceduralAurora.h"
 #include "Features/ProceduralSun.h"
-#include "Features/RainRefraction.h"
+#include "Features/RealRain.h"
 #include "Features/ScreenSpaceGI.h"
 #include "Features/ScreenSpaceShadows.h"
 #include "Features/ScreenshotFeature.h"
@@ -280,7 +281,7 @@ const std::vector<Feature*>& Feature::GetFeatureList()
 		&globals::features::screenshotFeature,
 		&globals::features::linearLighting,
 		&globals::features::effects11,
-		&globals::features::rainRefraction,
+		&globals::features::realRain,
 		&globals::features::unifiedWater,
 		&globals::features::extendedHorizon,
 		&globals::features::treeWind,
@@ -290,7 +291,8 @@ const std::vector<Feature*>& Feature::GetFeatureList()
 		&globals::features::physicalSky,
 		&globals::features::skin,
 		&globals::features::postProcessing,
-		&globals::features::proceduralAurora
+		&globals::features::proceduralAurora,
+		&globals::features::atmosphericOptics
 	};
 
 	return features;
@@ -422,6 +424,20 @@ std::string Feature::GetFeatureRequiredVersion(const std::string& shortName)
 	}
 
 	return "unknown";
+}
+
+std::string Feature::CurrentShortName(const std::string& shortName)
+{
+	static const auto currentByLegacy = [] {
+		std::unordered_map<std::string, std::string> index;
+		for (auto* feature : GetFeatureList())
+			if (auto legacy = feature->GetLegacyNames(); !legacy.shortName.empty())
+				index.emplace(std::move(legacy.shortName), feature->GetShortName());
+		return index;
+	}();
+
+	const auto it = currentByLegacy.find(shortName);
+	return it != currentByLegacy.end() ? it->second : shortName;
 }
 
 bool Feature::IsFeatureKnown(const std::string& shortName, REL::Version* outVersion)

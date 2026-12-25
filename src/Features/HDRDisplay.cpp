@@ -246,6 +246,22 @@ namespace
 		static inline REL::Relocation<decltype(thunk)> func;
 	};
 
+	// While a menu pauses the game, post-processing renders once into kMENUBG and this copies it to kFRAMEBUFFER
+	// every frame. ApplyHDR composites over hdrTexture, so the copy has to land there.
+	struct HDR_MenuBackground_Draw
+	{
+		static void thunk()
+		{
+			auto& hdr = globals::features::hdrDisplay;
+			hdr.RedirectFramebuffer();
+			globals::game::stateUpdateFlags->set(RE::BSGraphics::ShaderFlags::DIRTY_RENDERTARGET);
+			func();
+			hdr.RestoreFramebuffer();
+			globals::game::stateUpdateFlags->set(RE::BSGraphics::ShaderFlags::DIRTY_RENDERTARGET);
+		}
+		static inline REL::Relocation<decltype(thunk)> func;
+	};
+
 	// Bink movies draw into kFRAMEBUFFER outside both redirects, so ApplyHDR would overwrite them.
 	// Route the draw into the UI buffer like the interface; the Present path undoes it.
 	struct HDR_Movie_Draw
@@ -639,6 +655,7 @@ void HDRDisplay::PostPostLoad()
 		stl::write_thunk_call<HDR_Main_PostProcessing>(REL::RelocationID(100430, 107148).address() + REL::Relocate(0x1F0, 0x1E7));
 	}
 
+	stl::detour_thunk<HDR_MenuBackground_Draw>(REL::RelocationID(100412, 107130));
 	stl::detour_thunk<HDR_Movie_Draw>(REL::RelocationID(87907, 90279));
 }
 
@@ -986,6 +1003,7 @@ namespace
 	// Vtable slot 35 — patches alpha blend to [One, InvSrcAlpha, Add] when UI is composited from a
 	// separate buffer. Mods using [InvSrcAlpha, Zero] (e.g. IED) write alpha*(1-alpha) instead
 	// of alpha, causing ~94% scene bleed through opaque windows in the HDROutputCS composite.
+	// Only states set while the UI target is bound are patched, so other passes keep the alpha they write.
 	struct ID3D11DeviceContext_OMSetBlendState
 	{
 		static void WINAPI thunk(ID3D11DeviceContext* This, ID3D11BlendState* pBlendState, const FLOAT BlendFactor[4], UINT SampleMask)
@@ -994,8 +1012,11 @@ namespace
 				auto& hdr = globals::features::hdrDisplay;
 				const bool d3d11HdrCapture = hdr.loaded && hdr.settings.enableHDR && hdr.uiTexture;
 				const bool fgCapture = globals::features::upscaling.d3d12SwapChainActive;
-				if (d3d11HdrCapture || fgCapture)
-					pBlendState = hdr.GetPatchedAlphaBlendState(pBlendState);
+				if (d3d11HdrCapture || fgCapture) {
+					auto* patched = hdr.GetPatchedAlphaBlendState(pBlendState);
+					if (patched != pBlendState && hdr.IsUICoverageTargetBound(d3d11HdrCapture, fgCapture))
+						pBlendState = patched;
+				}
 			}
 			func(This, pBlendState, BlendFactor, SampleMask);
 		}
@@ -1007,6 +1028,21 @@ void HDRDisplay::InstallSwapChainPresentHooks(IDXGISwapChain* swapChain, std::ui
 {
 	stl::detour_vfunc<8, SwapChainPresentBottom>(swapChain, originalPresent);
 	stl::detour_vfunc<35, ID3D11DeviceContext_OMSetBlendState>(globals::d3d::context);
+}
+
+bool HDRDisplay::IsUICoverageTargetBound(bool hdrCapture, bool framebufferIsUI) const
+{
+	winrt::com_ptr<ID3D11RenderTargetView> bound;
+	globals::d3d::context->OMGetRenderTargets(1, bound.put(), nullptr);
+	if (!bound)
+		return false;
+
+	if (hdrCapture && uiTexture && bound.get() == uiTexture->rtv.get())
+		return true;
+	if (!framebufferIsUI)
+		return false;
+	auto& framebuffer = globals::game::renderer->GetRuntimeData().renderTargets[RE::RENDER_TARGET::kFRAMEBUFFER];
+	return bound.get() == REX::W32::AsReal(framebuffer.RTV);
 }
 
 ID3D11BlendState* HDRDisplay::GetPatchedAlphaBlendState(ID3D11BlendState* original)
@@ -1436,6 +1472,7 @@ void HDRDisplay::UpgradeLDRRenderTargets()
 	auto device = globals::d3d::device;
 
 	static const RE::RENDER_TARGETS::RENDER_TARGET ldrTargets[] = {
+		RE::RENDER_TARGETS::kMENUBG,
 		RE::RENDER_TARGETS::kLDR_DOWNSAMPLE0,
 		RE::RENDER_TARGETS::kLDR_BLURSWAP,
 		RE::RENDER_TARGETS::kBLURFULL_BUFFER,

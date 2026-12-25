@@ -43,7 +43,8 @@ using json = nlohmann::json;
  *       "Scale": 1.0,
  *       "Types": {
  *         "Arrow": { "File": "cursor.png", "HotspotX": 0, "HotspotY": 0 },
- *         "TextInput": { "File": "cursor_text.png", "HotspotX": 8, "HotspotY": 12 }
+ *         // SourceTheme (optional): theme folder to take the image from when this theme's own folder lacks it
+ *         "TextInput": { "File": "cursor_text.png", "HotspotX": 8, "HotspotY": 12, "SourceTheme": "DragonBlood" }
  *       }
  *     },
  *
@@ -208,6 +209,8 @@ public:
 		// UI Layout constants
 		static constexpr float BUTTON_SPACING = 8.0f;
 		static constexpr float OVERLAY_WINDOW_POSITION = 10.0f;
+		static constexpr float OVERLAY_CHIP_PADDING_X = 10.0f;  // Padding inside a one-line overlay chip (1080p baseline)
+		static constexpr float OVERLAY_CHIP_PADDING_Y = 6.0f;
 		static constexpr float FONT_CACHE_EPSILON = 0.01f;
 		static constexpr float CURSOR_POSITION_PADDING = 14.0f;
 		static constexpr float SEPARATOR_THICKNESS = 3.0f;
@@ -299,6 +302,7 @@ public:
 		static constexpr float HOME_PRESET_THUMB_SIZE = 64.0f;                              // Active preset thumbnail edge
 		static constexpr float HOME_DISCORD_BANNER_MAX_HEIGHT = 110.0f;                     // Discord banner height cap; its width follows the aspect ratio
 		static constexpr float ISSUES_REFRESH_SECONDS = 0.5f;                               // How often the Issues nav entry and Home recount active constraints
+		static constexpr size_t INTEGRITY_TOOLTIP_MAX_FILES = 20;                           // Modified shader paths the Needs Attention tooltip lists before "and N more"
 		static constexpr float HOME_STRIP_FIRST_FRAME_FRAMES = 4.0f;                        // Bottom strip height guess for the first frame, in frame heights
 		static constexpr ImVec4 HOME_DISCORD_BANNER_HOVER_COLOR{ 0.1f, 0.1f, 0.1f, 0.3f };  // Subtle hover behind the transparent banner button
 		static constexpr ImVec4 HOME_DISCORD_BANNER_ACTIVE_COLOR{ 0.2f, 0.2f, 0.2f, 0.5f };
