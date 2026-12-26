@@ -1099,8 +1099,10 @@ void Streamline::PrepareDLSSGPresent(ID3D12GraphicsCommandList* a_commandList, b
 	if (!slSetTagForFrame || !a_inputs.depth || !a_inputs.motionVectors || !a_inputs.hudless)
 		return;
 
-	// The shared textures live in COMMON and are overwritten by the D3D11 renderer once this frame's
-	// fence completes; eOnlyValidNow makes Streamline copy them on this command list.
+	// The shared textures live in COMMON. D3D11 overwrites them only after the fence signalled behind
+	// Present, and the presenting queue is blocked until DLSS-G has finished with them
+	// (eBlockPresentingClientQueue), so they stay valid until Present and Streamline need not copy them.
+	constexpr auto kLifecycle = sl::ResourceLifecycle::eValidUntilPresent;
 	constexpr uint32_t kCommonState = D3D12_RESOURCE_STATE_COMMON;
 	sl::Resource depthRes{ sl::ResourceType::eTex2d, a_inputs.depth, kCommonState };
 	sl::Resource mvecRes{ sl::ResourceType::eTex2d, a_inputs.motionVectors, kCommonState };
@@ -1108,10 +1110,10 @@ void Streamline::PrepareDLSSGPresent(ID3D12GraphicsCommandList* a_commandList, b
 	sl::Resource uiRes{ sl::ResourceType::eTex2d, a_inputs.ui, kCommonState };
 
 	sl::ResourceTag tags[] = {
-		{ &depthRes, sl::kBufferTypeDepth, sl::ResourceLifecycle::eOnlyValidNow, &a_inputs.renderExtent },
-		{ &mvecRes, sl::kBufferTypeMotionVectors, sl::ResourceLifecycle::eOnlyValidNow, &a_inputs.renderExtent },
-		{ &hudlessRes, sl::kBufferTypeHUDLessColor, sl::ResourceLifecycle::eOnlyValidNow, &a_inputs.displayExtent },
-		{ &uiRes, sl::kBufferTypeUIColorAndAlpha, sl::ResourceLifecycle::eOnlyValidNow, &a_inputs.displayExtent }
+		{ &depthRes, sl::kBufferTypeDepth, kLifecycle, &a_inputs.renderExtent },
+		{ &mvecRes, sl::kBufferTypeMotionVectors, kLifecycle, &a_inputs.renderExtent },
+		{ &hudlessRes, sl::kBufferTypeHUDLessColor, kLifecycle, &a_inputs.displayExtent },
+		{ &uiRes, sl::kBufferTypeUIColorAndAlpha, kLifecycle, &a_inputs.displayExtent }
 	};
 	const uint32_t tagCount = a_inputs.ui ? static_cast<uint32_t>(std::size(tags)) : static_cast<uint32_t>(std::size(tags)) - 1;
 

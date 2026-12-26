@@ -356,6 +356,8 @@ ID3D12GraphicsCommandList* DX12SwapChain::BeginD3D12Upscale()
 	// Same handoff as Present: D3D12 reads what the D3D11 renderer has written this frame.
 	fenceValue++;
 	DX::ThrowIfFailed(d3d11Context->Signal(d3d11Fence.get(), fenceValue));
+	// Submit the signal now; otherwise the D3D12 queue waits until D3D11 flushes on its own.
+	d3d11Context->Flush();
 	DX::ThrowIfFailed(commandQueue->Wait(d3d12Fence.get(), fenceValue));
 
 	upscaleSlot = (upscaleSlot + 1) % kUpscaleSlots;
@@ -430,6 +432,8 @@ HRESULT DX12SwapChain::Present(UINT SyncInterval, UINT Flags)
 	// Wait for D3D11 to finish (includes ApplyHDR scene encoding AND UIBrightnessCS)
 	fenceValue++;
 	DX::ThrowIfFailed(d3d11Context->Signal(d3d11Fence.get(), fenceValue));
+	if (useDLSSG)
+		d3d11Context->Flush();  // see BeginD3D12Upscale
 	DX::ThrowIfFailed(commandQueue->Wait(d3d12Fence.get(), fenceValue));
 
 	// New frame, reset
