@@ -3,6 +3,7 @@
 #include "../../Buffer.h"
 #include "../../State.h"
 
+#include <chrono>
 #include <cstdint>
 #include <d3d11_4.h>
 #include <d3d12.h>
@@ -154,14 +155,30 @@ public:
 
 	/** Consecutive failed DLSS frames after which DLSS is given up for TAA; rides out single-frame hiccups. */
 	static constexpr uint32_t kMaxDLSSFailures = 10;
+	/** Delays of the automatic retries after DLSS fell back to TAA, e.g. after a short VRAM shortage (eWarnOutOfVRAM). */
+	static constexpr float kDLSSRetryDelaysSeconds[] = { 5.0f, 10.0f, 20.0f, 30.0f, 60.0f };
+	static constexpr uint32_t kMaxDLSSRetries = static_cast<uint32_t>(std::size(kDLSSRetryDelaysSeconds));
+	/** DLSS has to run this long after a successful retry before the retry budget is refilled. */
+	static constexpr float kDLSSStableSeconds = 60.0f;
+
 	uint32_t dlssFailureStreak = 0;
 	bool dlssFailed = false;  ///< DLSS kept failing at runtime; Upscaling::GetUpscaleMethod uses TAA instead
+	uint32_t dlssRetryCount = 0;
+	bool dlssRetrying = false;  ///< DLSS runs again on a retry and has not produced a frame yet
+	std::chrono::steady_clock::time_point dlssRetryAt{};
+	std::chrono::steady_clock::time_point dlssRecoveredAt{};
 
 	/** @brief Counts a frame DLSS could not upscale and sets dlssFailed once the streak reaches kMaxDLSSFailures. */
 	void ReportDLSSFailure(std::string_view a_reason);
 
 	/** @brief Lets DLSS run again after a failure, e.g. when the user picks an upscaling method. */
 	void ResetDLSSFailure();
+
+	/** @brief Called once per frame: re-enables DLSS when a retry is due and refills the retry budget once DLSS is stable. */
+	void UpdateDLSSRetry();
+
+	/** @brief True while DLSS is on TAA and an automatic retry is still pending. */
+	bool IsDLSSRetryPending() const { return dlssFailed && dlssRetryCount < kMaxDLSSRetries; }
 
 	// Shared D3D11<->D3D12 textures for DLSS Super Resolution while Streamline runs on the D3D12 device
 	WrappedResource* dlssColorShared12 = nullptr;

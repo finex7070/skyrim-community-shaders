@@ -297,10 +297,16 @@ void Upscaling::DrawSettings()
 	if (*currentUpscaleMode == (uint)UpscaleMethod::kFSR && upscaleMethod == UpscaleMethod::kTAA)
 		Util::Text::Warning("%s", T(TKEY("fsr_renderdoc_fallback"), "AMD FSR is unavailable while RenderDoc is loaded, using TAA."));
 
-	if (*currentUpscaleMode == (uint)UpscaleMethod::kDLSS && streamline.dlssFailed)
-		Util::Text::Warning("%s", T(TKEY("dlss_failed_fallback"),
-									  "NVIDIA DLSS failed, using TAA instead. See CommunityShaders.log for the reason.\n"
-									  "To try again, switch to another method and back."));
+	if (*currentUpscaleMode == (uint)UpscaleMethod::kDLSS && streamline.dlssFailed) {
+		if (streamline.IsDLSSRetryPending())
+			Util::Text::Warning("%s", T(TKEY("dlss_failed_retrying"),
+										  "NVIDIA DLSS failed, using TAA for now. DLSS is retried automatically.\n"
+										  "See CommunityShaders.log for the reason."));
+		else
+			Util::Text::Warning("%s", T(TKEY("dlss_failed_fallback"),
+										  "NVIDIA DLSS failed, using TAA instead. See CommunityShaders.log for the reason.\n"
+										  "To try again, switch to another method and back."));
+	}
 
 	// Display warning for DLSS resolution limits
 	if (upscaleMethod == UpscaleMethod::kDLSS) {
@@ -1137,6 +1143,8 @@ void Upscaling::ConfigureTAA()
 
 void Upscaling::ConfigureUpscaling(RE::BSGraphics::State* a_viewport)
 {
+	streamline.UpdateDLSSRetry();
+
 	auto upscaleMethod = GetUpscaleMethod();
 
 	// Delete or create resources as necessary

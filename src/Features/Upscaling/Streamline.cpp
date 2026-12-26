@@ -535,13 +535,41 @@ void Streamline::ReportDLSSFailure(std::string_view a_reason)
 		return;
 
 	dlssFailed = true;
-	logger::error("[Streamline] DLSS failed for {} frames in a row ({}); using TAA instead", dlssFailureStreak, a_reason);
+	dlssRetrying = false;
+
+	if (dlssRetryCount < kMaxDLSSRetries) {
+		const float delay = kDLSSRetryDelaysSeconds[dlssRetryCount];
+		dlssRetryAt = std::chrono::steady_clock::now() + std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::duration<float>(delay));
+		logger::error("[Streamline] DLSS failed for {} frames in a row ({}); using TAA, retrying in {:.0f} s ({}/{})",
+			dlssFailureStreak, a_reason, delay, dlssRetryCount + 1, kMaxDLSSRetries);
+	} else {
+		logger::error("[Streamline] DLSS failed for {} frames in a row ({}); using TAA, no retries left", dlssFailureStreak, a_reason);
+	}
 }
 
 void Streamline::ResetDLSSFailure()
 {
 	dlssFailed = false;
+	dlssRetrying = false;
 	dlssFailureStreak = 0;
+	dlssRetryCount = 0;
+}
+
+void Streamline::UpdateDLSSRetry()
+{
+	const auto now = std::chrono::steady_clock::now();
+
+	if (IsDLSSRetryPending() && now >= dlssRetryAt) {
+		dlssFailed = false;
+		dlssRetrying = true;
+		dlssFailureStreak = 0;
+		++dlssRetryCount;
+		logger::info("[Streamline] Retrying DLSS ({}/{})", dlssRetryCount, kMaxDLSSRetries);
+		return;
+	}
+
+	if (!dlssFailed && !dlssRetrying && dlssRetryCount > 0 && now - dlssRecoveredAt >= std::chrono::duration<float>(kDLSSStableSeconds))
+		dlssRetryCount = 0;
 }
 
 bool Streamline::EvaluateDLSS(sl::ViewportHandle vp,
@@ -627,6 +655,11 @@ bool Streamline::EvaluateDLSS(sl::ViewportHandle vp,
 		return false;
 	}
 
+	if (dlssRetrying) {
+		dlssRetrying = false;
+		dlssRecoveredAt = std::chrono::steady_clock::now();
+		logger::info("[Streamline] DLSS works again after retry {}/{}", dlssRetryCount, kMaxDLSSRetries);
+	}
 	dlssFailureStreak = 0;
 	return true;
 }
